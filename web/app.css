@@ -51,12 +51,12 @@ h2{font-size:22px;margin:0;font-weight:800;letter-spacing:-.01em}
 .selinfo .acts{margin-top:10px}
 .mapwrap{position:relative;border-radius:22px;overflow:hidden}
 #map{height:clamp(180px,30vh,210px);border-radius:22px;overflow:hidden;background:var(--card2);position:relative}
-.mapbtn{position:absolute;top:10px;right:10px;z-index:30;height:40px;border:0;border-radius:14px;background:rgba(17,17,20,.86);color:var(--ink);font-weight:700;font-size:14px;padding:0 14px;display:flex;align-items:center;gap:6px;box-shadow:0 2px 8px rgba(0,0,0,.4)}
+.mapbtn{position:absolute;top:10px;left:10px;z-index:30;height:40px;border:0;border-radius:14px;background:rgba(17,17,20,.86);color:var(--ink);font-weight:700;font-size:14px;padding:0 14px;display:flex;align-items:center;gap:6px;box-shadow:0 2px 8px rgba(0,0,0,.4)}
 .mapbtn:active{transform:scale(.97)}
 body.map-full{overflow:hidden}
 body.map-full .mapwrap{position:fixed;inset:0;z-index:60;border-radius:0;background:var(--bg)}
 body.map-full #map{height:100%;border-radius:0}
-body.map-full .mapbtn{top:max(12px,env(safe-area-inset-top));right:max(12px,env(safe-area-inset-right))}
+body.map-full .mapbtn{top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left))}
 .mapempty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;color:var(--mute);font-size:15px}
 .mapempty b{color:var(--ink);display:block;font-size:18px;margin-bottom:6px}
 .pin{transform:translate(-50%,-100%);display:flex;flex-direction:column;align-items:center;cursor:pointer;font-family:"Pretendard Variable",Pretendard,sans-serif}
