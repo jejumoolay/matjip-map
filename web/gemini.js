@@ -159,3 +159,68 @@ export async function extractWithGemini({ apiKey, model = DEFAULT_GEMINI_MODEL, 
     }));
   return { restaurants };
 }
+
+/**
+ * 가게 하나의 최신 정보를 구글 검색(Google Search grounding)으로 찾아요.
+ * 반환: { hours, closed, menus[], parking, summary, phone, sources:[{title, uri}] }
+ * 일부 모델은 google_search 와 responseSchema 를 같이 못 써서, JSON 블록을 글로 요청하고 parseLoose 로 읽어요.
+ */
+export async function enrichSpotWithGemini({ apiKey, model = DEFAULT_GEMINI_MODEL, spot }) {
+  const name = String(spot?.name || "").trim();
+  if (!name) { const e = new Error("no name"); e.userMessage = "가게 이름이 없어서 찾을 수 없어요."; throw e; }
+  const addr = String(spot?.addr || "").trim(), phone = String(spot?.phone || "").trim();
+  const prompt = `아래 식당의 최신 정보를 구글 검색으로 찾아서 정리해 줘.
+식당 이름: ${name}
+주소: ${addr || "(모름)"}
+전화번호: ${phone || "(모름)"}
+
+규칙:
+- 구글 검색 결과에서 확인된 사실만 적어. 확인되지 않았거나 불확실하면 빈 문자열("") 또는 빈 배열([])로 둬. 추측하지 마.
+- 같은 이름의 다른 지점과 헷갈리지 않게 주소·전화번호를 꼭 대조해. 주소가 다르면 다른 가게 정보는 넣지 마.
+- hours: 영업시간 (예: "화-일 11:30-21:00 (브레이크타임 15:00-17:00)")
+- closed: 정기 휴무일 (예: "매주 월요일", 모르면 "")
+- menus: 대표 메뉴와 가격, 최대 6개 (예: "한우국밥 12,000원")
+- parking: 주차 안내 (예: "가게 앞 주차 3대 가능", "주차 불가", 모르면 "")
+- summary: 특징·소개 한두 문장 (예: "40년 전통 국밥집, 재료가 일찍 떨어져요.")
+- phone: 검색에서 확인된 전화번호 (확인 못 하면 "")
+아래 형식의 JSON 하나만 답해:
+{"hours":"","closed":"","menus":[],"parking":"","summary":"","phone":""}`;
+
+  const data = await callApi(`models/${encodeURIComponent(model)}:generateContent`, {
+    apiKey,
+    method: "POST",
+    body: {
+      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      tools: [{ google_search: {} }], // 구글 검색으로 최신 정보 확인
+      generationConfig: { thinkingConfig: { thinkingLevel: "low" }, maxOutputTokens: 4096 },
+    },
+  });
+
+  const cand = data?.candidates?.[0];
+  if (!cand) {
+    const reason = data?.promptFeedback?.blockReason || "";
+    const e = new Error("no candidate");
+    e.userMessage = reason ? `Gemini가 정보를 찾지 못했어요(${reason}).` : "Gemini가 답을 만들지 못했어요. 한 번 더 시도해 주세요.";
+    throw e;
+  }
+  const parts = cand.content?.parts || [];
+  const text = parts.filter((p) => !p.thought && typeof p.text === "string").map((p) => p.text).join("\n");
+  const json = parseLoose(text) || {};
+  const str = (v) => (typeof v === "string" ? v.trim() : "");
+  const list = (v) => (Array.isArray(v) ? v.map(String).map((x) => x.trim()).filter(Boolean).slice(0, 6) : []);
+  // 출처(groundingChunks) 링크
+  const sources = [];
+  for (const c of cand.groundingMetadata?.groundingChunks || []) {
+    const w = c?.web; if (!w) continue;
+    const uri = str(w.uri), title = str(w.title);
+    if ((!uri && !title) || sources.some((x) => x.uri === uri)) continue;
+    sources.push({ title, uri });
+  }
+  const info = { hours: str(json.hours), closed: str(json.closed), menus: list(json.menus), parking: str(json.parking), summary: str(json.summary), phone: str(json.phone), sources };
+  if (!info.hours && !info.closed && !info.menus.length && !info.parking && !info.summary) {
+    const e = new Error("no info");
+    e.userMessage = "인터넷에서 이 가게의 정보를 찾지 못했어요. 아래 검색 링크에서 직접 확인해 보세요.";
+    throw e;
+  }
+  return info;
+}

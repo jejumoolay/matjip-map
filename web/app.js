@@ -1,6 +1,6 @@
 // 맛집 지도 — 유튜브 링크를 넣고 '정리'를 누르면 맛집을 찾아 카테고리·지역별로 정리해요.
 import { extractCandidates, regionHints, categorize, regionOf, CATEGORY_ORDER } from "./extract.js";
-import { GEMINI_MODELS, DEFAULT_GEMINI_MODEL, testGemini, extractWithGemini } from "./gemini.js";
+import { GEMINI_MODELS, DEFAULT_GEMINI_MODEL, testGemini, extractWithGemini, enrichSpotWithGemini } from "./gemini.js";
 
 const CFG = Object.assign({ kakaoKey: "", repo: "", webVersion: "dev" }, window.MATJIP_CONFIG || {});
 const NATIVE = window.MatjipApp || null; // 안드로이드 앱 안에서만 있어요
@@ -155,6 +155,16 @@ const mergeStrings = (a, b) => {
     seen.add(k); out.push(t);
   }
   return out;
+};
+const mergeSources = (a, b) => {
+  const out = [], seen = new Set();
+  for (const x of [...(a || []), ...(b || [])]) {
+    const uri = String(x?.uri || "").trim(), title = String(x?.title || "").trim();
+    if (!uri && !title) continue;
+    const k = uri || title; if (seen.has(k)) continue;
+    seen.add(k); out.push({ title, uri });
+  }
+  return out.slice(0, 12);
 };
 function mergeSummaries(a, b) {
   const o = String(a || "").trim(), n = String(b || "").trim();
@@ -462,7 +472,22 @@ function openMore(s) {
   const vid = videoOf(s);
   // 병합되며 모인 다른 영상들(기본 vurl 말고)도 여기서 볼 수 있게 해요
   const extra = spotVideos(s).map((v) => ({ id: ytId(httpsOnly(v.url)), t: v.t, title: v.title, url: v.url })).filter((v) => v.id && v.url !== s.vurl);
+  const hasKey = !!settings.geminiKey;
+  const q = encodeURIComponent(`${s.name} ${s.addr || ""}`.trim());
+  const kakaoUrl = httpsOnly(s.placeUrl) || `https://map.kakao.com/?q=${encodeURIComponent(s.name + " " + (s.addr || ""))}`;
+  const links = `<div class="acts qlinks">
+      <a href="https://search.naver.com/search.naver?query=${q}" target="_blank" rel="noopener">네이버 검색</a>
+      <a href="${esc(kakaoUrl)}" target="_blank" rel="noopener">카카오맵</a>
+      <a href="https://www.google.com/search?q=${encodeURIComponent(`${s.name} ${s.addr || ""} 영업시간`.trim())}" target="_blank" rel="noopener">구글 검색</a>
+    </div>`;
+  const enrichUI = hasKey
+    ? `<button class="btn primary vbtn" type="button" id="m_enrich">🌐 자세한 정보 인터넷에서 찾기</button><p class="hintline" id="m_enrichmsg" role="status"></p>`
+    : `<p class="hintline">설정 → <b>AI 연결</b>에서 Gemini API 키를 넣으면 인터넷에서 영업시간·메뉴·주차 정보를 자동으로 찾아서 채워 드려요. <button type="button" class="ghost small" id="m_set">설정 열기</button></p>`;
+  const sources = (s.sources || []).filter((x) => x && (x.uri || x.title));
   openSheet(`<h2>${esc(s.name)}</h2><p class="sub2">${esc(s.addr || "")}</p>
+    ${enrichUI}
+    ${sources.length ? `<p class="hintline srcs">출처: ${sources.slice(0, 5).map((x) => x.uri ? `<a href="${esc(httpsOnly(x.uri))}" target="_blank" rel="noopener">${esc(x.title || x.uri)}</a>` : esc(x.title)).join(" · ")}</p>` : ""}
+    ${links}
     ${vid ? `<button class="btn primary vbtn" type="button" id="m_video">▶ 영상 보기${vid.t ? ` <small>${Math.floor(vid.t / 60)}:${String(vid.t % 60).padStart(2, "0")}부터</small>` : ""}</button>` : ""}
     ${extra.map((v, i) => `<button class="btn vbtn extravid" type="button" data-i="${i}">▶ 다른 영상 보기${v.t ? ` <small>${Math.floor(v.t / 60)}:${String(v.t % 60).padStart(2, "0")}부터</small>` : ""}${v.title ? ` <small>${esc(v.title)}</small>` : ""}</button>`).join("")}
     <label class="fl">카테고리<select id="m_cat">${CATEGORY_ORDER.map((c) => `<option${c === s.cat ? " selected" : ""}>${c}</option>`).join("")}</select></label>
@@ -470,12 +495,40 @@ function openMore(s) {
     <div class="row"><button class="btn" type="button" id="m_del">삭제</button><button class="btn" type="button" id="m_x">닫기</button><button class="btn primary" type="button" id="m_ok">저장</button></div>`);
   if ($("m_video")) $("m_video").onclick = () => { closeSheet(); openVideo(s); };
   $("sheetBody").querySelectorAll(".extravid").forEach((b) => b.onclick = () => { const v = extra[+b.dataset.i]; closeSheet(); openVideo(s, { id: v.id, t: v.t }); });
+  $("m_set")?.addEventListener("click", () => { closeSheet(); openSettings("ai"); });
+  $("m_enrich")?.addEventListener("click", () => enrichSpotFromWeb(s));
   $("m_x").onclick = closeSheet;
   $("m_ok").onclick = () => { s.cat = $("m_cat").value; s.memo = $("m_memo").value.trim(); s.unsure = false; persist(); closeSheet(); render(); };
   $("m_del").onclick = (e) => {
     if (!e.target.dataset.sure) { e.target.dataset.sure = 1; e.target.textContent = "한 번 더 누르면 삭제"; return; }
     spots = spots.filter((x) => x.id !== s.id); persist(); closeSheet(); render();
   };
+}
+
+/** 상세 시트의 '자세한 정보 인터넷에서 찾기': Gemini가 구글 검색으로 찾은 정보를 합쳐요(visited·memo는 유지) */
+async function enrichSpotFromWeb(s) {
+  const btn = $("m_enrich"), msg = $("m_enrichmsg");
+  if (!btn || !msg) return;
+  btn.disabled = true; msg.className = "hintline"; msg.textContent = "인터넷에서 정보를 찾는 중…";
+  try {
+    const r = await enrichSpotWithGemini({ apiKey: settings.geminiKey, model: settings.geminiModel || DEFAULT_GEMINI_MODEL, spot: s });
+    const inc = {
+      hours: [r.hours, r.closed ? `휴무: ${r.closed}` : ""].filter(Boolean).join(" · "),
+      menus: r.menus,
+      phone: r.phone,
+      summary: [r.summary, r.parking ? `주차: ${r.parking}` : ""].filter(Boolean).join(" "),
+    };
+    const changed = mergeSpot(s, inc);
+    s.updatedAt = Date.now();
+    s.sources = mergeSources(s.sources, r.sources);
+    persist(); render();
+    if (!sheet.open) { showResult(`<p><b>${esc(s.name)}</b> 정보를 인터넷에서 찾아 반영했어요.</p>`); return; } // 기다리는 사이 시트를 닫았을 때
+    openMore(s); // 최신 정보로 상세 시트를 바로 다시 그려요
+    const m2 = $("m_enrichmsg");
+    if (m2) { m2.textContent = changed ? `인터넷에서 찾은 정보를 반영했어요${r.sources?.length ? ` (출처 ${r.sources.length}곳)` : ""}` : "새로 추가할 정보를 찾지 못했어요. 이미 비슷한 정보가 있어요."; m2.className = "hintline " + (changed ? "okmsg" : ""); }
+  } catch (err) {
+    btn.disabled = false; msg.className = "hintline warn"; msg.textContent = err.userMessage || err.message || String(err);
+  }
 }
 
 async function copyText(t) { try { if (NATIVE?.copy) { NATIVE.copy(t); return true; } await navigator.clipboard.writeText(t); return true; } catch { return false; } }
