@@ -1,0 +1,53 @@
+name: 안드로이드 APK 빌드·릴리스
+
+on:
+  push:
+    branches: [main]
+    paths: ["android/**", ".github/workflows/android.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      VERSION_CODE: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+      - name: 서명 키 준비
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD_SECRET: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          # 저장소 Secrets에 KEYSTORE_BASE64가 있으면 그것을, 없으면 저장소에 든 기본 키를 써요.
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD_SECRET" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEYSTORE_PASSWORD_SECRET" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${{ secrets.KEY_ALIAS || 'matjip' }}" >> "$GITHUB_ENV"
+          else
+            echo "KEYSTORE_FILE=$GITHUB_WORKSPACE/android/keystore/matjip.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=matjip-map" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=matjip-map" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=matjip" >> "$GITHUB_ENV"
+          fi
+      - name: APK 빌드
+        working-directory: android
+        run: ./gradlew assembleRelease --no-daemon
+      - name: 릴리스 만들기
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.${VERSION_CODE}"
+          cp android/app/build/outputs/apk/release/app-release.apk matjip-map.apk
+          NOTES="$(git log -1 --pretty=%s)"
+          gh release create "$TAG" matjip-map.apk --title "맛집 지도 1.0.${VERSION_CODE}" --notes "$NOTES" --latest

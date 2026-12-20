@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0e0e11">
+<title>맛집 지도</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://cdn.jsdelivr.net">
+<link href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" rel="stylesheet">
+<link rel="stylesheet" href="app.css">
+<script src="config.js"></script>
+</head>
+<body>
+<div id="banner" hidden></div>
+
+<header class="card hero">
+  <button class="icon" id="openSettings" aria-label="설정">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.5 7.5 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L15 3h-4l-.4 2.9a7.6 7.6 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.5 7.5 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1c.5.4 1.1.7 1.7 1L11 21h4l.4-2.9c.6-.3 1.2-.6 1.7-1l2.5 1 2-3.5L19.4 13ZM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z" transform="translate(-1 0)"/></svg>
+  </button>
+  <h1>맛집 지도</h1>
+  <p class="sub">유튜브·SNS에서 본 맛집을 모아 지도에서 바로 찾아보세요</p>
+  <div class="stats"><b id="nAll">0</b><span>곳</span><b id="nVisited">0</b><span>다녀옴</span><b id="nQueue" class="q">0</b><span class="q">정리 대기</span></div>
+</header>
+
+<section class="card">
+  <form id="linkForm" autocomplete="off">
+    <input id="link" type="text" inputmode="url" placeholder="유튜브·인스타·틱톡 영상 링크 붙여넣기" aria-label="영상 링크">
+    <div class="btns">
+      <label class="btn" for="shots">캡처 사진 선택</label>
+      <input id="shots" type="file" accept="image/*" multiple hidden>
+      <button class="btn" type="button" id="addManual">직접 추가</button>
+      <button class="btn" type="button" id="saveMemo">링크 메모 저장</button>
+      <button class="btn primary" type="submit" id="autoBtn">자동 정리</button>
+    </div>
+  </form>
+  <div id="shotList" class="shots" hidden></div>
+  <p class="hint" id="modeHint"></p>
+  <div id="status" role="status" hidden></div>
+</section>
+
+<nav class="chips" id="chips" aria-label="필터"></nav>
+
+<section class="card mapcard">
+  <div class="maphead">
+    <h2 id="selName">식당을 선택하세요</h2>
+    <button class="mini" id="fitAll" type="button">전체 보기</button>
+  </div>
+  <div id="selInfo" class="selinfo" hidden></div>
+  <div id="map"><div class="mapempty" id="mapEmpty"></div></div>
+</section>
+
+<section class="card" id="queueCard" hidden>
+  <h2>정리 대기 링크</h2>
+  <div id="queue"></div>
+</section>
+
+<section class="list" id="list"></section>
+
+<footer class="foot"><span id="ver"></span></footer>
+
+<!-- 결과/편집/설정 시트 -->
+<dialog id="sheet"><div class="sheet" id="sheetBody"></div></dialog>
+
+<script src="app.js" type="module"></script>
+</body>
+</html>
