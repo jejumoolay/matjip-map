@@ -42,7 +42,7 @@ function loadKakao() {
     s.onload = () => kakao.maps.load(() => {
       $("mapEmpty")?.remove();
       map = new kakao.maps.Map($("map"), { center: new kakao.maps.LatLng(36.3, 127.8), level: 13 });
-      map.addControl(new kakao.maps.ZoomControl(), kakao.maps.ControlPosition.RIGHT);
+      map.addControl(new kakao.maps.ZoomControl(), kakao.maps.ControlPosition.BOTTOMRIGHT); // 우상단은 '크게 보기' 버튼 자리라서 아랫쪽에 둬요
       places = new kakao.maps.services.Places();
       geocoder = new kakao.maps.services.Geocoder();
       res(true); drawPins(); fit();
@@ -124,6 +124,93 @@ function progress(steps) {
 }
 function showResult(html) { const r = $("result"); r.hidden = !html; r.innerHTML = html || ""; }
 
+/* ---------- 같은 가게 병합(덮어쓰기 + 정보 추가) ---------- */
+const hasText = (v) => typeof v === "string" && v.trim() !== "";
+const addrKey = (s) => String(s.addr || "").trim();
+const intTime = (v) => Math.max(0, Math.floor(Number(v) || 0));
+// 같은 가게 찾기: 같은 id · 같은 카카오 placeId · 또는 이름(norm)+주소가 같음
+function findSameSpot(list, s) {
+  const n = norm(s.name), a = addrKey(s);
+  return list.find((x) => (s.id && x.id === s.id) || (s.placeId && x.placeId && x.placeId === s.placeId) || (n && norm(x.name) === n && addrKey(x) === a)) || null;
+}
+// 그 가게의 모든 영상 기록을 중복 없이 [{url, title, t}]로 (기본 vurl 포함)
+function spotVideos(s) {
+  const out = [];
+  const add = (v) => {
+    if (!v || !hasText(v.url)) return;
+    const url = String(v.url).trim(), t = intTime(v.t), title = String(v.title || "").trim();
+    const ex = out.find((x) => x.url === url);
+    if (ex) { if (!hasText(ex.title) && title) ex.title = title; if (!(ex.t > 0) && t > 0) ex.t = t; return; }
+    out.push({ url, title, t });
+  };
+  for (const v of Array.isArray(s.videos) ? s.videos : []) add(v);
+  if (hasText(s.vurl)) add({ url: s.vurl, title: s.vtitle || "", t: s.t });
+  return out;
+}
+const mergeStrings = (a, b) => {
+  const out = [], seen = new Set();
+  for (const v of [...(a || []), ...(b || [])]) {
+    const t = String(v ?? "").trim(); if (!t) continue;
+    const k = norm(t); if (seen.has(k)) continue;
+    seen.add(k); out.push(t);
+  }
+  return out;
+};
+function mergeSummaries(a, b) {
+  const o = String(a || "").trim(), n = String(b || "").trim();
+  if (!n) return o;
+  if (!o) return n;
+  const no = norm(o), nn = norm(n);
+  if (no === nn || no.includes(nn)) return o; // 같은 내용이면 중복 없이 유지
+  if (nn.includes(no)) return n;              // 새 요약이 더 자세하면 덮어쓰기
+  return o + " / " + n;                       // 새 정보면 추가
+}
+/**
+ * 기존 가게(old)에 새 정보(inc)를 합쳐요.
+ * - 비어 있지 않은 최신 값으로 덮어쓰기
+ * - 메뉴·요약·영상 기록은 합치기(중복 제거)
+ * - visited(다녀옴)·memo(내 메모)·id·added 는 건드리지 않아요
+ * 바뀐 항목이 있으면 그 개수를 반환해요.
+ */
+function mergeSpot(old, inc) {
+  let changed = 0;
+  const prevVids = spotVideos(old); // 덮어쓰기 전의 영상 기록을 먼저 보관
+  for (const k of ["name", "addr", "kcat", "placeId", "placeUrl", "phone", "hours", "cat", "sido", "sigungu", "vurl", "vtitle"]) {
+    const v = inc[k];
+    if (hasText(v) && old[k] !== v.trim()) { old[k] = v.trim(); changed++; }
+  }
+  for (const k of ["lat", "lng", "t"]) {
+    const raw = inc[k]; if (raw === "" || raw === null || raw === undefined) continue;
+    const v = Number(raw);
+    if (Number.isFinite(v) && old[k] !== v) { old[k] = v; changed++; }
+  }
+  if (inc.unsure === true) { if (old.unsure === undefined && !hasText(old.placeId)) { old.unsure = true; changed++; } } // 이미 카카오에서 확인된 가게는 '확인 필요'로 되돌리지 않아요
+  else if (old.unsure) { old.unsure = false; changed++; }
+
+  const menus = mergeStrings(old.menus, inc.menus);
+  if (JSON.stringify(menus) !== JSON.stringify(old.menus || [])) { old.menus = menus; changed++; }
+
+  const sum = mergeSummaries(old.summary, inc.summary);
+  if (sum !== String(old.summary || "").trim()) { old.summary = sum; changed++; }
+
+  // 영상 기록: 예전 영상 + 새 영상(inc.vurl, inc.videos)을 중복 없이 합쳐요
+  const vids = prevVids.map((v) => ({ ...v }));
+  const addVid = (v) => {
+    if (!v || !hasText(v.url)) return;
+    const url = String(v.url).trim(), t = intTime(v.t), title = String(v.title || "").trim();
+    const ex = vids.find((x) => x.url === url);
+    if (ex) { if (!hasText(ex.title) && title) ex.title = title; if (!(ex.t > 0) && t > 0) ex.t = t; return; }
+    vids.push({ url, title, t });
+  };
+  if (hasText(inc.vurl)) addVid({ url: inc.vurl, title: inc.vtitle || "", t: inc.t });
+  for (const v of Array.isArray(inc.videos) ? inc.videos : []) addVid(v);
+  // 영상이 2개 이상이거나 이미 videos가 있을 때만 저장해요(같은 영상을 다시 넣은 경우는 변경 아님)
+  if (vids.length > 1 || Array.isArray(old.videos)) {
+    if (JSON.stringify(vids) !== JSON.stringify(Array.isArray(old.videos) ? old.videos : [])) { old.videos = vids; changed++; }
+  }
+  return changed;
+}
+
 $("addForm").onsubmit = async (e) => {
   e.preventDefault();
   if (busy) return;
@@ -141,7 +228,6 @@ $("addForm").onsubmit = async (e) => {
     let cands = extractCandidates({ title: v.title, description: v.description });
     const ctx = { title: v.title, hashtags: cands[0]?.hashtags || [], hints: regionHints(v.title, cands[0]?.hashtags) };
     let found = [];
-    const seen = new Set(spots.map((s) => s.placeId || norm(s.name) + s.addr));
     const already = (p) => found.some((f) => (f.placeId && f.placeId === p.placeId) || norm(f.name) === norm(p.name));
     const addAI = async (restaurants) => {
       for (const r of restaurants || []) {
@@ -186,20 +272,38 @@ $("addForm").onsubmit = async (e) => {
     if (!found.length) { askName(url, v, aiErr); return; }
     const now = Date.now();
     lastAdded = [];
-    let dup = 0;
+    let updated = 0, same = 0;
+    const undoLog = [], touched = new Set(); // 되돌리기용 · 이번에 새로 넣거나 업데이트한 가게 id
     found.forEach((f, i) => {
-      if (seen.has(f.placeId || norm(f.name) + f.addr)) { dup++; return; }
-      const s = { id: newId(), added: now - i, visited: false, memo: "", vurl: url, vtitle: v.title || "", ...f, cat: categorize(f.kcat, f.summary + " " + v.title), ...regionOf(f.addr) };
-      spots.unshift(s); lastAdded.push(s.id);
+      const inc = { ...f, vurl: url, vtitle: v.title || "", cat: categorize(f.kcat, f.summary + " " + v.title), ...regionOf(f.addr) };
+      const old = findSameSpot(spots, inc);
+      if (old) {
+        const before = JSON.parse(JSON.stringify(old));
+        if (mergeSpot(old, inc) > 0) { undoLog.push({ type: "update", id: old.id, before }); updated++; touched.add(old.id); }
+        else same++;
+        return;
+      }
+      const s = { id: newId(), added: now - i, visited: false, memo: "", ...inc, videos: hasText(url) ? [{ url, title: v.title || "", t: intTime(f.t) }] : [] };
+      spots.unshift(s); lastAdded.push(s.id); touched.add(s.id); undoLog.push({ type: "add", id: s.id });
     });
     persist();
-    filter = "all"; selId = lastAdded[0] || null; render(); fit(lastAdded.length ? spots.filter((s) => lastAdded.includes(s.id)) : null);
+    filter = "all"; selId = lastAdded[0] || [...touched][0] || null; render(); fit(touched.size ? spots.filter((s) => touched.has(s.id)) : null);
     $("link").value = "";
     setTimeout(() => progress(null), 1200);
-    showResult(lastAdded.length
-      ? `<p><b>${lastAdded.length}곳</b>을 정리했어요: ${spots.filter((s) => lastAdded.includes(s.id)).map((s) => `${esc(s.name)} <small>${esc(s.cat)} · ${esc(s.sido)} ${esc(s.sigungu)}</small>`).join(", ")}${dup ? ` <small>(이미 있던 ${dup}곳 제외)</small>` : ""}</p><button type="button" class="ghost" id="undo">되돌리기</button>`
+    const touchedSpots = spots.filter((s) => touched.has(s.id));
+    const bits = [];
+    if (lastAdded.length) bits.push(`새로 <b>${lastAdded.length}곳</b> 추가`);
+    if (updated) bits.push(`기존 <b>${updated}곳</b> 정보 업데이트`);
+    showResult(touched.size
+      ? `<p>${bits.join(" · ")}${same ? ` <small>(변경 없는 ${same}곳 제외)</small>` : ""}<br>${touchedSpots.map((s) => `${esc(s.name)} <small>${esc(s.cat)} · ${esc(s.sido)} ${esc(s.sigungu)}</small>`).join(", ")}</p><button type="button" class="ghost" id="undo">되돌리기</button>`
       : `<p>이 영상의 맛집은 이미 모두 저장돼 있어요.</p>`);
-    $("undo")?.addEventListener("click", () => { spots = spots.filter((s) => !lastAdded.includes(s.id)); persist(); lastAdded = []; showResult(""); render(); fit(); });
+    $("undo")?.addEventListener("click", () => {
+      [...undoLog].reverse().forEach((u) => {
+        if (u.type === "add") spots = spots.filter((s) => s.id !== u.id);
+        else { const ix = spots.findIndex((s) => s.id === u.id); if (ix >= 0) spots[ix] = u.before; }
+      });
+      persist(); lastAdded = []; showResult(""); render(); fit();
+    });
   } catch (err) {
     progress(null); showResult(`<p class="warn">${esc(err.userMessage || err.message || err)}</p>`);
   } finally { busy = false; $("goBtn").disabled = false; }
@@ -227,8 +331,11 @@ function pickPlace(hits, url, v) {
   showResult(`<p>어느 가게인가요?</p>${hits.map((p, i) => `<button type="button" class="pickrow" data-i="${i}"><b>${esc(p.place_name)}</b><small>${esc(p.road_address_name || p.address_name)} · ${esc((p.category_name || "").split(" > ").slice(-1)[0])}</small></button>`).join("")}`);
   $("result").querySelectorAll(".pickrow").forEach((b) => b.onclick = () => {
     const f = place(hits[+b.dataset.i], { summary: "", menus: [] });
-    const s = { id: newId(), added: Date.now(), visited: false, memo: "", vurl: url, vtitle: v.title || "", ...f, cat: categorize(f.kcat), ...regionOf(f.addr) };
-    spots.unshift(s); persist(); selId = s.id; showResult(`<p><b>${esc(s.name)}</b>을(를) 넣었어요.</p>`); $("link").value = ""; render(); fit([s]);
+    const inc = { ...f, vurl: url, vtitle: v.title || "", cat: categorize(f.kcat), ...regionOf(f.addr) };
+    const old = findSameSpot(spots, inc); // 이미 있는 가게면 새 정보만 합쳐요
+    const s = old || { id: newId(), added: Date.now(), visited: false, memo: "", ...inc, videos: hasText(url) ? [{ url, title: v.title || "", t: intTime(f.t) }] : [] };
+    if (old) mergeSpot(old, inc); else spots.unshift(s);
+    persist(); selId = s.id; showResult(`<p><b>${esc(s.name)}</b>을(를) ${old ? "이미 있어서 정보를 합쳤어요" : "넣었어요"}.</p>`); $("link").value = ""; render(); fit([s]);
   });
 }
 
@@ -353,12 +460,16 @@ sheet.addEventListener("close", syncBackLayer);
 
 function openMore(s) {
   const vid = videoOf(s);
+  // 병합되며 모인 다른 영상들(기본 vurl 말고)도 여기서 볼 수 있게 해요
+  const extra = spotVideos(s).map((v) => ({ id: ytId(httpsOnly(v.url)), t: v.t, title: v.title, url: v.url })).filter((v) => v.id && v.url !== s.vurl);
   openSheet(`<h2>${esc(s.name)}</h2><p class="sub2">${esc(s.addr || "")}</p>
     ${vid ? `<button class="btn primary vbtn" type="button" id="m_video">▶ 영상 보기${vid.t ? ` <small>${Math.floor(vid.t / 60)}:${String(vid.t % 60).padStart(2, "0")}부터</small>` : ""}</button>` : ""}
+    ${extra.map((v, i) => `<button class="btn vbtn extravid" type="button" data-i="${i}">▶ 다른 영상 보기${v.t ? ` <small>${Math.floor(v.t / 60)}:${String(v.t % 60).padStart(2, "0")}부터</small>` : ""}${v.title ? ` <small>${esc(v.title)}</small>` : ""}</button>`).join("")}
     <label class="fl">카테고리<select id="m_cat">${CATEGORY_ORDER.map((c) => `<option${c === s.cat ? " selected" : ""}>${c}</option>`).join("")}</select></label>
     <label class="fl">내 메모<textarea id="m_memo" placeholder="같이 간 사람, 먹은 메뉴, 별점…">${esc(s.memo || "")}</textarea></label>
     <div class="row"><button class="btn" type="button" id="m_del">삭제</button><button class="btn" type="button" id="m_x">닫기</button><button class="btn primary" type="button" id="m_ok">저장</button></div>`);
   if ($("m_video")) $("m_video").onclick = () => { closeSheet(); openVideo(s); };
+  $("sheetBody").querySelectorAll(".extravid").forEach((b) => b.onclick = () => { const v = extra[+b.dataset.i]; closeSheet(); openVideo(s, { id: v.id, t: v.t }); });
   $("m_x").onclick = closeSheet;
   $("m_ok").onclick = () => { s.cat = $("m_cat").value; s.memo = $("m_memo").value.trim(); s.unsure = false; persist(); closeSheet(); render(); };
   $("m_del").onclick = (e) => {
@@ -376,8 +487,8 @@ function stopVideo() {
   $("vsheetBody").innerHTML = "";
 }
 function closeVideo() { stopVideo(); if (vsheet.open) vsheet.close(); }
-function openVideo(s) {
-  const vid = videoOf(s); if (!vid) return;
+function openVideo(s, custom = null) {
+  const vid = custom || videoOf(s); if (!vid) return;
   const src = `https://www.youtube.com/embed/${vid.id}?autoplay=1&rel=0${vid.t ? `&start=${vid.t}` : ""}`;
   const watch = `https://www.youtube.com/watch?v=${vid.id}${vid.t ? `&t=${vid.t}s` : ""}`;
   const ts = vid.t ? ` · ${Math.floor(vid.t / 60)}:${String(vid.t % 60).padStart(2, "0")}부터` : "";
@@ -539,9 +650,21 @@ function openSettings(tab = "ai") {
     if ($("s_impw").hidden) { $("s_impw").hidden = false; $("s_import").textContent = "되살리기"; return; }
     try {
       const j = JSON.parse($("s_imp").value); if (!Array.isArray(j.spots)) throw 0;
-      const ids = new Set(spots.map((s) => s.id));
-      spots = [...spots, ...j.spots.filter((s) => s && s.id && s.name && !ids.has(s.id)).map((s) => ({ ...s, cat: s.cat && CATEGORY_ORDER.includes(s.cat) ? s.cat : categorize(s.kcat || "", s.cat || ""), ...(s.sido ? {} : regionOf(s.addr)) }))];
+      let added = 0, updated = 0, same = 0;
+      for (const raw of j.spots) {
+        if (!raw || !raw.id || !raw.name) continue;
+        const inc = { ...raw, cat: raw.cat && CATEGORY_ORDER.includes(raw.cat) ? raw.cat : categorize(raw.kcat || "", raw.cat || ""), ...(raw.sido ? {} : regionOf(raw.addr)) };
+        const old = findSameSpot(spots, inc);
+        if (old) { if (mergeSpot(old, inc) > 0) updated++; else same++; }
+        else { spots.push(inc); added++; }
+      }
       persist(); closeSheet(); render(); fit();
+      const bits = [];
+      if (added) bits.push(`새로 ${added}곳 추가`);
+      if (updated) bits.push(`기존 ${updated}곳 정보 업데이트`);
+      if (same) bits.push(`변경 없는 ${same}곳`);
+      $("s_imp").value = ""; $("s_imp").placeholder = "백업 내용"; $("s_impw").hidden = true; $("s_import").textContent = "백업 붙여넣기";
+      showResult(`<p>백업에서 ${bits.length ? bits.join(" · ") : "가져올 가게가 없어요"}.</p>`);
     } catch { $("s_imp").value = ""; $("s_imp").placeholder = "백업을 읽지 못했어요. 다시 붙여 넣어 주세요."; }
   };
   $("s_reload").onclick = reloadFresh;

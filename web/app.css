@@ -166,6 +166,8 @@ details.sec summary{cursor:pointer;font-weight:700;margin-bottom:12px}
 .acts .vid{background:var(--accent);color:#fff}
 .vbtn{width:100%;margin:0 0 12px;gap:6px}
 .vbtn small{font-weight:600;opacity:.8}
+.extravid{justify-content:flex-start;overflow:hidden}
+.extravid small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .vsheet{background:var(--card);border-radius:28px 28px 0 0;padding:18px 18px calc(18px + env(safe-area-inset-bottom));max-height:92dvh;overflow-y:auto}
 .vhead h2{font-size:19px;margin:0 0 12px;overflow-wrap:anywhere}
 .vhead h2 small{color:var(--mute);font-weight:600;font-size:14px}
