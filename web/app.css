@@ -103,3 +103,45 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 code{background:var(--card2);padding:1px 6px;border-radius:6px;font-size:13px;overflow-wrap:anywhere}
 @media(prefers-reduced-motion:reduce){.spin{animation:none}}
 @media(min-width:620px){.btns{grid-template-columns:repeat(4,minmax(0,1fr))}}
+/* v2: 간단한 화면 */
+.hero h1{margin-bottom:14px}
+.add{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;padding:16px}
+.add #link{height:60px;font-size:17px}
+.go{height:60px;min-width:96px;border:0;border-radius:18px;background:var(--accent);color:#fff;font-weight:800;font-size:18px;padding:0 20px}
+.go:disabled{opacity:.6}
+.go.small{height:50px;min-width:72px;font-size:16px}
+.progress,.result{grid-column:1/-1}
+.progress{display:grid;gap:8px;padding:4px 4px 0}
+.step{display:flex;gap:10px;align-items:center;color:var(--mute);font-size:15px}
+.step i{width:10px;height:10px;border-radius:50%;background:var(--line);flex:none}
+.step.now{color:var(--ink)}.step.now i{background:var(--yellow);animation:pulse 1s infinite alternate}
+.step.done i{background:var(--ok)}.step.fail{color:#ffb4a6}.step.fail i{background:#ffb4a6}
+@keyframes pulse{to{opacity:.3}}
+.result{background:var(--card2);border-radius:16px;padding:14px 16px;font-size:15px}
+.result p{margin:0 0 8px}.result p:last-child{margin:0}
+.result small{color:var(--mute)}
+.ghost{height:40px;border:0;border-radius:12px;background:var(--line);padding:0 14px;font-weight:700}
+.ask{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) auto;gap:8px;margin-top:6px}
+.ask input{height:50px;border:0;border-radius:14px;background:var(--card);padding:0 14px;font-size:16px}
+.pickrow{display:grid;width:100%;text-align:left;border:0;background:var(--card);border-radius:14px;padding:12px 14px;margin-top:8px;gap:2px}
+.pickrow small{color:var(--mute)}
+.seg{display:grid;grid-template-columns:1fr 1fr;background:var(--card);border-radius:18px;padding:5px;margin-bottom:12px}
+.seg button{height:46px;border:0;border-radius:14px;background:none;font-weight:700;font-size:16px;color:var(--mute)}
+.seg button[aria-selected=true]{background:#f5f5f7;color:#111}
+.sel{margin-top:12px;font-size:16px}.sel small{color:var(--mute)}
+.group{margin-bottom:22px}
+.group h2{display:flex;align-items:center;gap:10px;margin:0 4px 10px;font-size:21px}
+.group h2 i{width:12px;height:12px;border-radius:50%}
+.group h2 small,.group h4 small{color:var(--mute);font-weight:600;font-size:15px}
+.group h4{margin:14px 6px 8px;font-size:16px;color:var(--mute)}
+.group .item{margin-bottom:10px}
+.ihead{display:flex;gap:8px;align-items:center;flex-wrap:wrap;cursor:pointer}
+.ihead i{width:10px;height:10px;border-radius:50%;flex:none}
+.ihead h3{margin:0;font-size:18px}
+.note{margin:4px 0 0;font-size:15px;line-height:1.5}
+.menus{margin:4px 0 0;padding:0;list-style:none;display:flex;flex-wrap:wrap;gap:6px}
+.menus li{background:var(--card2);border-radius:10px;padding:4px 10px;font-size:13.5px}
+.sec.first{margin-top:10px;border:0;padding-top:0}
+.row.tight{margin-top:0}
+details.sec summary{cursor:pointer;font-weight:700;margin-bottom:12px}
+@media(max-width:420px){.ask{grid-template-columns:minmax(0,1fr) auto}.ask #askArea{grid-column:1}.ask .go{grid-row:1/3;grid-column:2;height:auto}}

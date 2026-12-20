@@ -19,13 +19,22 @@ function friendly(err) {
   return e;
 }
 
-export async function extractWithClaude({ apiKey, prompt, images = [] }) {
+export async function extractWithClaude({ apiKey, url, title = "", description = "" }) {
   const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true });
-  const content = [
-    ...images.map((img) => ({ type: "image", source: { type: "base64", media_type: img.type, data: img.b64 } })),
-    { type: "text", text: prompt },
-  ];
-  const messages = [{ role: "user", content }];
+  const hasDesc = description.trim().length > 30;
+  const prompt = `아래 유튜브 영상에서 소개된 식당을 모두 찾아 줘.
+영상 링크: ${url}
+제목: ${title || "(모름)"}
+설명란:
+"""${description.slice(0, 6000) || "(없음)"}"""
+
+${hasDesc ? "설명란과 제목을 근거로 찾되, 필요하면 웹 검색으로 확인해." : "설명란이 없으니 웹 검색으로 영상 제목·채널·관련 블로그를 찾아 확인해."}
+- 영상에 실제로 나온 식당만. 확인이 안 되면 restaurants를 빈 배열로.
+- area는 카카오맵 검색용 "시/구/동" 지역, address는 알면 도로명 주소.
+- summary는 영상에서 소개한 내용 한두 문장, menus는 "메뉴 가격" 형식 최대 4개.
+- 아래 JSON 하나만 답해:
+{"restaurants":[{"name":"","area":"","address":"","summary":"","menus":[]}]}`;
+  const messages = [{ role: "user", content: prompt }];
 
   try {
     for (let i = 0; i < 5; i++) {
@@ -35,12 +44,12 @@ export async function extractWithClaude({ apiKey, prompt, images = [] }) {
         betas: ["server-side-fallback-2026-07-01"],
         fallbacks: "default",
         output_config: { effort: "medium" },
-        tools: [{ type: "web_search_20260318", name: "web_search", max_uses: 8 }],
+        tools: [{ type: "web_search_20260318", name: "web_search", max_uses: hasDesc ? 3 : 8 }],
         messages,
       });
       if (res.stop_reason === "pause_turn") { messages.push({ role: "assistant", content: res.content }); continue; }
       if (res.stop_reason === "refusal") {
-        const e = new Error("refusal"); e.userMessage = "Claude가 이 요청을 처리하지 않았어요. 다른 영상으로 시도해 주세요."; throw e;
+        const e = new Error("refusal"); e.userMessage = "Claude가 이 요청을 처리하지 않았어요."; throw e;
       }
       const text = res.content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
       const json = parseLoose(text);

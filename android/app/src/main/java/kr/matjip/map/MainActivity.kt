@@ -130,6 +130,15 @@ class MainActivity : Activity() {
 
         @JavascriptInterface fun checkUpdate(manual: Boolean) = updater.check(manual)
 
+        @JavascriptInterface fun fetchVideo(url: String, callbackId: String) {
+            kotlin.concurrent.thread {
+                val json = runCatching { VideoInfo.fetch(url) }.getOrElse { JSONObject().put("error", it.message ?: "오류") }
+                runOnUiThread {
+                    web.evaluateJavascript("window.__videoCb && window.__videoCb[${JSONObject.quote(callbackId)}] && window.__videoCb[${JSONObject.quote(callbackId)}](${JSONObject.quote(json.toString())})", null)
+                }
+            }
+        }
+
         @JavascriptInterface fun reloadFresh() = runOnUiThread {
             web.clearCache(true)
             web.loadUrl(BuildConfig.WEB_URL + "?v=" + System.currentTimeMillis())
