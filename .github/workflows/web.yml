@@ -22,7 +22,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: 설정 파일 만들기 (카카오 키·버전)
         env:
           KAKAO_JS_KEY: ${{ vars.KAKAO_JS_KEY }}
@@ -32,9 +32,7 @@ jobs:
           echo "{\"web\":\"$VER\"}" > web/version.json
           cat web/config.js
       - uses: actions/configure-pages@v5
-        with:
-          enablement: true
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v4
         with:
           path: web
       - id: deploy
