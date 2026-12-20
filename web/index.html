@@ -36,7 +36,10 @@
 <nav class="chips" id="chips" aria-label="필터"></nav>
 
 <section class="card mapcard">
-  <div id="map"><div class="mapempty" id="mapEmpty"><div>지도를 불러오는 중…</div></div></div>
+  <div class="mapwrap" id="mapWrap">
+    <div id="map"><div class="mapempty" id="mapEmpty"><div>지도를 불러오는 중…</div></div></div>
+    <button type="button" id="mapToggle" class="mapbtn" aria-label="지도 크게 보기">⤢ 크게 보기</button>
+  </div>
   <div id="sel" class="sel" hidden></div>
 </section>
 

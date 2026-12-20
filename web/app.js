@@ -325,9 +325,10 @@ function render() {
 }
 function select(id, fromList) {
   selId = id; render();
+  // (선택·필터는 history 항목을 만들지 않고, 뒤로가기 때 window.matjipBack()이 한 번에 풀어요)
   const s = spots.find((x) => x.id === id);
   if (fromList && s && map && Number.isFinite(s.lat)) { map.setLevel(Math.min(map.getLevel(), 4)); map.panTo(new kakao.maps.LatLng(s.lat, s.lng)); $("map").scrollIntoView({ block: "center", behavior: "smooth" }); }
-  else $("i_" + id)?.scrollIntoView({ block: "center", behavior: "smooth" });
+  else if (!mapFull) $("i_" + id)?.scrollIntoView({ block: "center", behavior: "smooth" }); // 전체화면 지도일 때는 뒤의 목록으로 스크롤하지 않아요
 }
 
 $("byCat").onclick = () => { view = "cat"; filter = "all"; render(); fit(); };
@@ -345,9 +346,10 @@ $("groups").addEventListener("click", (e) => {
 
 /* ---------- 시트 ---------- */
 const sheet = $("sheet");
-const openSheet = (html) => { $("sheetBody").innerHTML = html; if (!sheet.open) sheet.showModal(); };
+const openSheet = (html) => { $("sheetBody").innerHTML = html; if (!sheet.open) { sheet.showModal(); syncBackLayer(); } };
 const closeSheet = () => sheet.close();
 sheet.addEventListener("click", (e) => { if (e.target === sheet) closeSheet(); });
+sheet.addEventListener("close", syncBackLayer);
 
 function openMore(s) {
   const vid = videoOf(s);
@@ -385,11 +387,56 @@ function openVideo(s) {
       <a class="btn" href="${esc(watch)}" target="_blank" rel="noopener">유튜브에서 열기</a>
       <button class="btn primary" type="button" id="v_close">닫기</button>
     </div>`;
-  if (!vsheet.open) vsheet.showModal();
+  if (!vsheet.open) { vsheet.showModal(); syncBackLayer(); }
   $("v_close").onclick = closeVideo;
 }
 vsheet.addEventListener("click", (e) => { if (e.target === vsheet) closeVideo(); });
-vsheet.addEventListener("close", stopVideo); // Esc·뒤로가기로 닫아도 소리가 멈춰요
+vsheet.addEventListener("close", () => { stopVideo(); syncBackLayer(); }); // Esc·뒤로가기로 닫아도 소리가 멈춰요
+
+/* ---------- 뒤로가기: 열린 화면을 한 단계씩 닫아요 ---------- */
+// 안드로이드 앱은 MainActivity가 window.matjipBack()을 불러요. 처리했으면 true, 맨 처음 화면이면 false.
+window.matjipBack = () => {
+  if (vsheet.open) { closeVideo(); return true; }
+  if (sheet.open) { closeSheet(); return true; }
+  if (mapFull) { setMapFull(false); return true; }
+  if (selId || filter !== "all") { selId = null; filter = "all"; render(); fit(); return true; }
+  return false;
+};
+
+/* ---------- 지도 작게 보기 / 크게 보기(전체화면) ---------- */
+let mapFull = false, scrollBeforeMap = 0;
+function setMapFull(on) {
+  if (mapFull === on) return;
+  mapFull = on;
+  if (on) { scrollBeforeMap = window.scrollY; document.body.classList.add("map-full"); }
+  else document.body.classList.remove("map-full");
+  const b = $("mapToggle");
+  b.textContent = on ? "✕ 작게 보기" : "⤢ 크게 보기";
+  b.setAttribute("aria-label", on ? "지도 작게 보기" : "지도 크게 보기");
+  b.setAttribute("aria-pressed", on);
+  requestAnimationFrame(() => {
+    if (map && map.relayout) map.relayout(); // 컨테이너 크기가 바뀐 뒤 타일 다시 그리기
+    fit();
+    if (!on) window.scrollTo(0, scrollBeforeMap); // 크게 보기 전 보던 위치로 돌아오기
+  });
+}
+$("mapToggle").onclick = () => setMapFull(!mapFull);
+window.addEventListener("keydown", (e) => { if (e.key === "Escape" && mapFull) setMapFull(false); });
+window.addEventListener("resize", () => { if (mapFull && map && map.relayout) map.relayout(); });
+// 브라우저(웹앱)에서는 시트·영상이 열려 있는 동안 history 항목을 하나만 밀어 두어
+// 브라우저 뒤로가기(popstate)로도 한 단계씩 닫히게 해요. 앱(WebView) 안에서는 건드리지 않아요.
+let backLayer = false, backLayerDropping = false;
+function syncBackLayer() {
+  if (NATIVE) return;
+  const open = vsheet.open || sheet.open;
+  if (open && !backLayer) { backLayer = true; try { history.pushState({ matjipBack: true }, ""); } catch {} }
+  if (!open && backLayer) { backLayer = false; backLayerDropping = true; try { history.back(); } catch { backLayerDropping = false; } }
+}
+window.addEventListener("popstate", () => {
+  if (backLayerDropping) { backLayerDropping = false; return; } // 버튼으로 닫을 때 생긴 popstate는 무시
+  backLayer = false;
+  window.matjipBack();
+});
 
 /* ---------- 설정 ---------- */
 function gStatus() {

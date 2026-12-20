@@ -9,6 +9,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
@@ -32,6 +33,8 @@ class MainActivity : Activity() {
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private var fullscreenView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    private var backBusy = false // 웹에 뒤로가기를 묻고 답을 기다리는 동안 중복 실행 방지
+    private var lastBackAt = 0L // 맨 처음 화면에서 뒤로 두 번 누르면 종료(2초 안)
     private val webHost = Uri.parse(BuildConfig.WEB_URL).host
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -142,8 +145,28 @@ class MainActivity : Activity() {
 
     @Deprecated("Activity API")
     override fun onBackPressed() {
+        handleBack()
+    }
+
+    /** 뒤로가기: 유튜브 전체화면 → 웹 화면 한 단계씩(영상·시트·전체화면 지도·선택/필터) → 웹 히스토리 → 두 번 누르면 종료 */
+    private fun handleBack() {
         if (fullscreenView != null) { chrome.onHideCustomView(); return }
-        if (web.canGoBack()) web.goBack() else super.onBackPressed()
+        if (backBusy) return
+        backBusy = true
+        val js = "(function(){try{return (window.matjipBack && window.matjipBack()) === true}catch(e){return false}})()"
+        web.evaluateJavascript(js) { result ->
+            backBusy = false
+            if (result == "true") { lastBackAt = 0L; return@evaluateJavascript } // 웹 화면 한 단계 닫음
+            if (web.canGoBack()) { lastBackAt = 0L; web.goBack(); return@evaluateJavascript }
+            val now = SystemClock.uptimeMillis()
+            if (lastBackAt != 0L && now - lastBackAt <= 2000L) {
+                lastBackAt = 0L
+                finish()
+            } else {
+                lastBackAt = now
+                Toast.makeText(this, "한 번 더 누르면 종료해요", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     override fun onResume() {
