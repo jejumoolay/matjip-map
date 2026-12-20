@@ -9,6 +9,8 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -17,28 +19,37 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.Toast
 import org.json.JSONObject
 
 class MainActivity : Activity() {
 
     private lateinit var web: WebView
+    private lateinit var root: FrameLayout
+    private lateinit var chrome: WebChromeClient
     private lateinit var updater: Updater
     private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var fullscreenView: View? = null
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private val webHost = Uri.parse(BuildConfig.WEB_URL).host
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         web = WebView(this).apply { setBackgroundColor(Color.parseColor("#0E0E11")) }
-        setContentView(web)
+        root = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0E0E11"))
+            addView(web, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+        setContentView(root)
         updater = Updater(this) { msg -> sendToPage("matjipUpdateMessage", msg) }
 
         web.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             cacheMode = WebSettings.LOAD_DEFAULT
-            mediaPlaybackRequiresUserGesture = true
+            mediaPlaybackRequiresUserGesture = false // 앱 안 유튜브 iframe(autoplay=1)이 소리와 함께 바로 재생되도록
         }
         web.addJavascriptInterface(Bridge(), "MatjipApp")
         web.webViewClient = object : WebViewClient() {
@@ -54,7 +65,7 @@ class MainActivity : Activity() {
                 if (req.isForMainFrame) view.loadDataWithBaseURL(null, OFFLINE_HTML, "text/html", "utf-8", null)
             }
         }
-        web.webChromeClient = object : WebChromeClient() {
+        chrome = object : WebChromeClient() {
             override fun onShowFileChooser(view: WebView, cb: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
                 fileCallback?.onReceiveValue(null)
                 fileCallback = cb
@@ -65,7 +76,26 @@ class MainActivity : Activity() {
                     fileCallback = null; false
                 }
             }
+
+            // 인앱 유튜브 iframe의 전체 화면 버튼
+            override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
+                if (fullscreenView != null) { callback.onCustomViewHidden(); return }
+                fullscreenView = view
+                fullscreenCallback = callback
+                web.visibility = View.GONE
+                root.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            }
+
+            override fun onHideCustomView() {
+                val view = fullscreenView ?: return
+                root.removeView(view)
+                web.visibility = View.VISIBLE
+                fullscreenView = null
+                fullscreenCallback?.onCustomViewHidden()
+                fullscreenCallback = null
+            }
         }
+        web.webChromeClient = chrome
 
         val shared = sharedText(intent)
         web.loadUrl(if (shared != null) BuildConfig.WEB_URL + "?share=" + Uri.encode(shared) else BuildConfig.WEB_URL)
@@ -112,6 +142,7 @@ class MainActivity : Activity() {
 
     @Deprecated("Activity API")
     override fun onBackPressed() {
+        if (fullscreenView != null) { chrome.onHideCustomView(); return }
         if (web.canGoBack()) web.goBack() else super.onBackPressed()
     }
 

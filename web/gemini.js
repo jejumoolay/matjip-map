@@ -1,0 +1,161 @@
+// Gemini API로 영상·음성 속 맛집 추출 (설정에 Gemini API 키를 넣은 경우에만 사용)
+// - 유튜브 URL을 file_data.file_uri로 넘겨 Gemini가 영상(화면·자막)과 음성을 직접 살펴요.
+// - 브라우저에서 https://generativelanguage.googleapis.com 로 직접 호출해요 (CORS 지원, 키는 x-goog-api-key 헤더로만 보내요).
+// - API 키는 코드에 넣지 않고 localStorage(설정)에만 저장해요.
+const BASE = "https://generativelanguage.googleapis.com/v1beta";
+
+// 2026-12 기준 Gemini 공식 문서에서 유튜브 URL(file_data.file_uri) 입력을 지원하는 모델들
+// (gemini-2.5-flash는 문서상 단종되어 gemini-3.5-flash-lite로 자동 연결돼요)
+export const GEMINI_MODELS = [
+  { id: "gemini-helium", label: "Gemini Helium · 추천 (빠르고 똑똑, 무료 등급 가능)" },
+  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite · 가장 빠르고 저렴 (무료 등급 가능)" },
+  { id: "gemini-4-neon", label: "Gemini 4 Neon · 더 깊은 추론 (유료 등급)" },
+  { id: "gemini-4-carbon", label: "Gemini 4 Carbon · 가장 깊은 추론 (유료 등급)" },
+];
+export const DEFAULT_GEMINI_MODEL = "gemini-helium";
+
+// 오류 문구에 API 키가 섞여 나오지 않게 지워요
+const scrub = (text, key) => (key ? String(text || "").split(key).join("***") : String(text || ""));
+
+function apiError(status, data, key) {
+  const raw = data?.error?.message || "";
+  const msg = scrub(raw, key);
+  const e = new Error(msg || `HTTP ${status}`);
+  if (/API key not valid|API_KEY_INVALID|API key expired/i.test(raw)) e.userMessage = "Gemini API 키가 올바르지 않아요. 설정 → AI 연결에서 키를 확인해 주세요.";
+  else if (status === 400) e.userMessage = `Gemini가 요청을 처리하지 못했어요${msg ? `: ${msg}` : ""}`;
+  else if (status === 401 || status === 403) e.userMessage = "Gemini API 키가 올바르지 않거나 이 모델을 쓸 권한이 없어요. 설정 → AI 연결에서 키와 모델을 확인해 주세요.";
+  else if (status === 404) e.userMessage = "이 모델은 지금 이 키로 쓸 수 없어요. 설정 → AI 연결에서 다른 모델을 골라 보세요.";
+  else if (status === 429) e.userMessage = "Gemini 사용량 한도에 걸렸어요. 잠시 후 다시 시도하거나 다른 모델을 골라 보세요.";
+  else if (status >= 500) e.userMessage = "Gemini 서버가 잠시 바빠요. 잠시 후 다시 시도해 주세요.";
+  else e.userMessage = `Gemini API 오류(${status})${msg ? `: ${msg}` : ""}`;
+  return e;
+}
+
+async function callApi(path, { apiKey, method = "GET", body }) {
+  let res;
+  try {
+    res = await fetch(`${BASE}/${path}`, {
+      method,
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    const e = new Error("network");
+    e.userMessage = "Gemini에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.";
+    throw e;
+  }
+  let data = null;
+  try { data = await res.json(); } catch {}
+  if (!res.ok) throw apiError(res.status, data, apiKey);
+  return data;
+}
+
+/** 키와 모델이 실제로 쓸 수 있는지 확인해요 (토큰을 쓰지 않는 모델 정보 조회) */
+export async function testGemini({ apiKey, model = DEFAULT_GEMINI_MODEL }) {
+  const t0 = Date.now();
+  const data = await callApi(`models/${encodeURIComponent(model)}`, { apiKey });
+  const id = String(data?.name || "").replace(/^models\//, "") || model;
+  const methods = Array.isArray(data?.supportedGenerationMethods) ? data.supportedGenerationMethods : [];
+  if (methods.length && !methods.includes("generateContent")) {
+    const e = new Error("no generateContent");
+    e.userMessage = `${id} 모델은 이 앱에서 쓸 수 없어요. 다른 모델을 골라 주세요.`;
+    throw e;
+  }
+  return { model: id, displayName: data?.displayName || "", ms: Date.now() - t0 };
+}
+
+const RESPONSE_SCHEMA = {
+  type: "object",
+  properties: {
+    restaurants: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "식당 이름(상호). 지점명이 있으면 함께" },
+          area: { type: "string", description: "카카오맵 검색용 지역. 예: 경북 경산시, 서울 강남구" },
+          address: { type: "string", description: "영상에서 확인된 도로명 주소. 모르면 빈 문자열" },
+          menus: { type: "array", items: { type: "string" }, description: "메뉴와 가격 (예: \"한우국밥 12,000원\") 최대 4개" },
+          hours: { type: "string", description: "영업시간·휴무 안내. 모르면 빈 문자열" },
+          phone: { type: "string", description: "전화번호. 모르면 빈 문자열" },
+          summary: { type: "string", description: "영상에서 소개한 내용 한두 문장" },
+          t: { type: "number", description: "영상에서 이 식당이 소개되는 시각(초). 모르면 0" },
+        },
+        required: ["name"],
+      },
+    },
+  },
+  required: ["restaurants"],
+};
+
+function parseLoose(text) {
+  const a = text.indexOf("{"), b = text.lastIndexOf("}");
+  if (a < 0 || b <= a) return null;
+  try { return JSON.parse(text.slice(a, b + 1)); } catch { return null; }
+}
+
+/** 유튜브 URL(file_data.file_uri)로 영상·음성을 분석해 식당 목록을 돌려줘요 */
+export async function extractWithGemini({ apiKey, model = DEFAULT_GEMINI_MODEL, url, title = "", description = "" }) {
+  const prompt = `아래 유튜브 영상을 처음부터 끝까지 보고 들으면서(화면의 자막·간판·설명 문구와 음성/대사 모두), 영상에서 소개된 식당·카페를 모두 찾아 줘.
+영상 URL: ${url}
+제목: ${title || "(모름)"}
+설명란:
+"""${String(description || "").slice(0, 4000) || "(없음)"}"""
+
+규칙:
+- 영상에 실제로 나오거나 말로 소개된 식당만 넣어. 추측은 넣지 말고, 없으면 restaurants를 빈 배열로 해.
+- name은 화면·자막에 나온 상호명 그대로.
+- area는 카카오맵에서 검색하기 좋은 지역("시/군/구/동"), address는 영상에서 확인된 도로명 주소만(모르면 빈 문자열).
+- menus는 "메뉴 가격" 형식으로 최대 4개, hours는 영업시간·휴무, phone은 전화번호(있을 때만, 없으면 빈 문자열).
+- summary는 영상에서 이 식당을 소개한 내용 한두 문장.
+- t는 영상에서 이 식당이 나오는 시각(초, 숫자). 모르면 0.
+- 아래 JSON 하나만 답해: {"restaurants":[{"name":"","area":"","address":"","menus":[],"hours":"","phone":"","summary":"","t":0}]}`;
+
+  const data = await callApi(`models/${encodeURIComponent(model)}:generateContent`, {
+    apiKey,
+    method: "POST",
+    body: {
+      contents: [{ role: "user", parts: [{ file_data: { file_uri: url } }, { text: prompt }] }],
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: RESPONSE_SCHEMA,
+        thinkingConfig: { thinkingLevel: "low" },
+        maxOutputTokens: 16384,
+      },
+    },
+  });
+
+  const cand = data?.candidates?.[0];
+  if (!cand) {
+    const reason = data?.promptFeedback?.blockReason || "";
+    const e = new Error("no candidate");
+    e.userMessage = reason
+      ? `Gemini가 이 영상을 분석하지 못했어요(${reason}). 공개 영상만 분석할 수 있어요.`
+      : "Gemini가 답을 만들지 못했어요. 한 번 더 시도해 주세요.";
+    throw e;
+  }
+  const parts = cand.content?.parts || [];
+  const text = parts.filter((p) => !p.thought && typeof p.text === "string").map((p) => p.text).join("\n");
+  const json = parseLoose(text);
+  if (!json || !Array.isArray(json.restaurants)) {
+    const fr = cand.finishReason || "";
+    const e = new Error("bad json");
+    if (fr === "SAFETY" || fr === "PROHIBITED_CONTENT" || fr === "RECITATION" || fr === "BLOCKLIST") e.userMessage = `Gemini가 이 영상 내용을 답으로 만들지 못했어요(${fr}).`;
+    else if (fr === "MAX_TOKENS") e.userMessage = "Gemini 답이 길어져 잘렸어요. 한 번 더 시도해 주세요.";
+    else e.userMessage = "Gemini 답변을 읽지 못했어요. 한 번 더 시도해 주세요.";
+    throw e;
+  }
+  const restaurants = json.restaurants
+    .filter((r) => r && typeof r.name === "string" && r.name.trim())
+    .map((r) => ({
+      name: r.name.trim(),
+      area: typeof r.area === "string" ? r.area.trim() : "",
+      address: typeof r.address === "string" ? r.address.trim() : "",
+      menus: Array.isArray(r.menus) ? r.menus.map(String).map((m) => m.trim()).filter(Boolean).slice(0, 4) : [],
+      hours: typeof r.hours === "string" ? r.hours.trim() : "",
+      phone: typeof r.phone === "string" ? r.phone.trim() : "",
+      summary: typeof r.summary === "string" ? r.summary.trim() : "",
+      t: Math.max(0, Math.round(Number(r.t) || 0)),
+    }));
+  return { restaurants };
+}

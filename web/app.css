@@ -145,3 +145,25 @@ code{background:var(--card2);padding:1px 6px;border-radius:6px;font-size:13px;ov
 .row.tight{margin-top:0}
 details.sec summary{cursor:pointer;font-weight:700;margin-bottom:12px}
 @media(max-width:420px){.ask{grid-template-columns:minmax(0,1fr) auto}.ask #askArea{grid-column:1}.ask .go{grid-row:1/3;grid-column:2;height:auto}}
+/* v3: 설정 탭 · 인앱 영상 보기 */
+.tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;background:var(--card2);border-radius:18px;padding:5px;margin:10px 0 2px}
+.tabs button{height:46px;border:0;border-radius:14px;background:none;font-weight:700;font-size:15.5px;color:var(--mute);padding:0 4px;white-space:nowrap}
+.tabs button[aria-selected=true]{background:#f5f5f7;color:#111}
+.pill{display:inline-block;margin-left:8px;font-size:12px;font-weight:700;padding:3px 10px;border-radius:999px;background:var(--card2);color:var(--mute);vertical-align:2px}
+.pill.ok{background:rgba(60,207,142,.18);color:var(--ok)}
+.hintline{color:var(--mute);font-size:13.5px;line-height:1.5;margin:2px 0 10px}
+.hintline a{color:#9cc8ff;overflow-wrap:anywhere}
+.hintline.warn{color:#ffb4a6}
+.hintline.okmsg{color:var(--ok)}
+.ghost.small{height:34px;font-size:13.5px;padding:0 10px;margin-left:4px;vertical-align:1px}
+.acts .vid{background:var(--accent);color:#fff}
+.vbtn{width:100%;margin:0 0 12px;gap:6px}
+.vbtn small{font-weight:600;opacity:.8}
+.vsheet{background:var(--card);border-radius:28px 28px 0 0;padding:18px 18px calc(18px + env(safe-area-inset-bottom));max-height:92dvh;overflow-y:auto}
+.vhead h2{font-size:19px;margin:0 0 12px;overflow-wrap:anywhere}
+.vhead h2 small{color:var(--mute);font-weight:600;font-size:14px}
+.vframe{position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:18px;overflow:hidden}
+.vframe iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+.vacts{display:flex;gap:10px;margin-top:14px}
+.vacts .btn{flex:1;text-decoration:none;color:var(--ink)}
+.vacts .btn.primary{color:#111}

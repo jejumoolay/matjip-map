@@ -1,5 +1,6 @@
 // 맛집 지도 — 유튜브 링크를 넣고 '정리'를 누르면 맛집을 찾아 카테고리·지역별로 정리해요.
 import { extractCandidates, regionHints, categorize, regionOf, CATEGORY_ORDER } from "./extract.js";
+import { GEMINI_MODELS, DEFAULT_GEMINI_MODEL, testGemini, extractWithGemini } from "./gemini.js";
 
 const CFG = Object.assign({ kakaoKey: "", repo: "", webVersion: "dev" }, window.MATJIP_CONFIG || {});
 const NATIVE = window.MatjipApp || null; // 안드로이드 앱 안에서만 있어요
@@ -12,6 +13,7 @@ const httpsOnly = (u) => (/^https:\/\//i.test(u || "") ? u : "");
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const findUrl = (t) => (String(t || "").match(/https?:\/\/[^\s<>"']+/) || [""])[0];
 const ytId = (u) => (String(u).match(/(?:youtu\.be\/|v=|shorts\/|embed\/|live\/)([\w-]{11})/) || [])[1] || "";
+const videoOf = (s) => { const id = ytId(httpsOnly(s.vurl)); return id ? { id, t: Math.max(0, Math.floor(Number(s.t) || 0)) } : null; };
 const norm = (s) => String(s || "").replace(/\s|\(.*?\)|본점$|점$/g, "").toLowerCase();
 
 /* ---------- 저장 ---------- */
@@ -140,25 +142,48 @@ $("addForm").onsubmit = async (e) => {
     const ctx = { title: v.title, hashtags: cands[0]?.hashtags || [], hints: regionHints(v.title, cands[0]?.hashtags) };
     let found = [];
     const seen = new Set(spots.map((s) => s.placeId || norm(s.name) + s.addr));
+    const already = (p) => found.some((f) => (f.placeId && f.placeId === p.placeId) || norm(f.name) === norm(p.name));
+    const addAI = async (restaurants) => {
+      for (const r of restaurants || []) {
+        if (!r || !r.name) continue;
+        const c = { names: [r.name], address: r.address || "", hint: r.area || "", summary: r.summary || "", menus: r.menus || [], hours: r.hours || "", phone: r.phone || "", t: Number(r.t) || 0 };
+        const p = await resolve(c, ctx);
+        if (p && !already(p)) found.push(p);
+      }
+    };
     for (let i = 0; i < cands.length; i++) {
       steps[1] = [`가게 찾는 중 (${i + 1}/${cands.length})`, "now"]; progress(steps);
       const r = await resolve(cands[i], ctx);
-      if (r && !found.some((f) => (f.placeId && f.placeId === r.placeId) || norm(f.name) === norm(r.name))) found.push(r);
+      if (r && !already(r)) found.push(r);
     }
-    // 설명란으로 못 찾았고 Claude 키가 있으면 Claude에게
+    // 설명란에서 못 찾았거나 설명란이 비어 있으면 Gemini가 영상·음성 내용을 직접 분석해요
+    const yid = ytId(url);
+    let aiErr = "";
+    if ((!found.length || !String(v.description || "").trim()) && settings.geminiKey && yid) {
+      steps[1] = ["Gemini가 영상·음성을 살펴보는 중", "now"]; progress(steps);
+      try {
+        const j = await extractWithGemini({
+          apiKey: settings.geminiKey,
+          model: settings.geminiModel || DEFAULT_GEMINI_MODEL,
+          url: `https://www.youtube.com/watch?v=${yid}`,
+          title: v.title,
+          description: v.description,
+        });
+        await addAI(j.restaurants);
+      } catch (err) { aiErr = err.userMessage || err.message || String(err); }
+    }
+    // 그래도 못 찾았고 Claude 키가 있으면 Claude에게
     if (!found.length && settings.claudeKey) {
       steps[1] = ["Claude가 영상 내용을 살펴보는 중", "now"]; progress(steps);
-      const { extractWithClaude } = await import("./claude.js");
-      const j = await extractWithClaude({ apiKey: settings.claudeKey, url, title: v.title, description: v.description });
-      for (const r of j.restaurants || []) {
-        const c = { names: [r.name], address: r.address || "", hint: r.area || "", summary: r.summary || "", menus: r.menus || [] };
-        const p = await resolve(c, ctx);
-        if (p && !found.some((f) => f.placeId === p.placeId)) found.push(p);
-      }
+      try {
+        const { extractWithClaude } = await import("./claude.js");
+        const j = await extractWithClaude({ apiKey: settings.claudeKey, url, title: v.title, description: v.description });
+        await addAI(j.restaurants);
+      } catch (err) { aiErr = aiErr || err.userMessage || err.message || String(err); }
     }
     steps[1] = [`가게 ${found.length}곳 찾음`, found.length ? "done" : "fail"]; steps[2][1] = found.length ? "done" : ""; progress(steps);
 
-    if (!found.length) { askName(url, v); return; }
+    if (!found.length) { askName(url, v, aiErr); return; }
     const now = Date.now();
     lastAdded = [];
     let dup = 0;
@@ -181,10 +206,14 @@ $("addForm").onsubmit = async (e) => {
 };
 
 // 설명란에 가게 정보가 없을 때: 이름만 물어봐요
-function askName(url, v) {
+function askName(url, v, aiErr = "") {
   setTimeout(() => progress(null), 600);
-  showResult(`<p>${v.description || NATIVE ? "영상 설명란에서 가게 정보를 찾지 못했어요." : "브라우저에서는 영상 설명란을 읽을 수 없어요(앱에서는 돼요)."} 가게 이름을 알려 주시면 위치를 찾아 넣을게요.</p>
+  const why = v.description || NATIVE ? "영상 설명란에서 가게 정보를 찾지 못했어요." : "브라우저에서는 영상 설명란을 읽을 수 없어요(앱에서는 돼요).";
+  const gemHint = settings.geminiKey ? "" : `<p class="hintline">설정 → <b>AI 연결</b>에서 Gemini API 키를 넣으면 영상·음성도 분석할 수 있어요. <button type="button" class="ghost small" id="askGem">설정 열기</button></p>`;
+  showResult(`<p>${why} 가게 이름을 알려 주시면 위치를 찾아 넣을게요.</p>
+    ${aiErr ? `<p class="warn">${esc(aiErr)}</p>` : ""}${gemHint}
     <div class="ask"><input id="askName" placeholder="가게 이름 (예: 을지면옥)" aria-label="가게 이름"><input id="askArea" placeholder="지역 (선택)" aria-label="지역"><button type="button" class="go small" id="askGo">찾기</button></div><p class="warn" id="askErr"></p>`);
+  $("askGem")?.addEventListener("click", () => openSettings("ai"));
   $("askName").focus();
   $("askGo").onclick = async () => {
     const n = $("askName").value.trim(); if (!n) return;
@@ -220,8 +249,7 @@ function drawChips() {
     .map(([k, l, n]) => `<button class="chip" data-f="${esc(k)}" aria-pressed="${filter === k}">${view === "cat" && COLORS[k] ? `<i style="background:${COLORS[k]}"></i>` : ""}${esc(l)} <small>${n}</small></button>`).join("");
 }
 function itemHTML(s) {
-  const v = httpsOnly(s.vurl), id = ytId(v);
-  const vlink = id ? `https://www.youtube.com/watch?v=${id}${s.t ? `&t=${s.t}s` : ""}` : v;
+  const v = httpsOnly(s.vurl), vid = videoOf(s);
   const sub = (s.kcat || "").split(" > ").slice(-1)[0];
   return `<article class="item${s.id === selId ? " sel" : ""}" id="i_${esc(s.id)}" data-id="${esc(s.id)}">
     <div class="ihead" data-a="sel"><i style="background:${COLORS[s.cat] || COLORS["기타"]}"></i><h3>${esc(s.name)}</h3>
@@ -234,7 +262,7 @@ function itemHTML(s) {
     <div class="acts">
       <a class="kakao" href="${esc(httpsOnly(s.placeUrl) || `https://map.kakao.com/?q=${encodeURIComponent(s.name + " " + (s.addr || ""))}`)}" target="_blank" rel="noopener">카카오맵</a>
       ${Number.isFinite(s.lat) ? `<a href="https://map.kakao.com/link/to/${encodeURIComponent(s.name)},${s.lat},${s.lng}" target="_blank" rel="noopener">길찾기</a>` : ""}
-      ${vlink ? `<a href="${esc(vlink)}" target="_blank" rel="noopener">영상${s.t ? " " + Math.floor(s.t / 60) + ":" + String(s.t % 60).padStart(2, "0") : ""}</a>` : ""}
+      ${vid ? `<button type="button" data-a="video" class="vid">▶ 영상 보기${vid.t ? " " + Math.floor(vid.t / 60) + ":" + String(vid.t % 60).padStart(2, "0") : ""}</button>` : v ? `<a href="${esc(v)}" target="_blank" rel="noopener">영상</a>` : ""}
       <button type="button" data-a="visit" class="${s.visited ? "on" : ""}">${s.visited ? "다녀옴 ✓" : "다녀왔어요"}</button>
       <button type="button" data-a="more" aria-label="더보기">⋯</button>
     </div></article>`;
@@ -311,6 +339,7 @@ $("groups").addEventListener("click", (e) => {
   const s = spots.find((x) => x.id === el.dataset.id); if (!s) return;
   if (a === "sel") select(s.id, true);
   if (a === "visit") { s.visited = !s.visited; persist(); render(); }
+  if (a === "video") openVideo(s);
   if (a === "more") openMore(s);
 });
 
@@ -321,10 +350,13 @@ const closeSheet = () => sheet.close();
 sheet.addEventListener("click", (e) => { if (e.target === sheet) closeSheet(); });
 
 function openMore(s) {
+  const vid = videoOf(s);
   openSheet(`<h2>${esc(s.name)}</h2><p class="sub2">${esc(s.addr || "")}</p>
+    ${vid ? `<button class="btn primary vbtn" type="button" id="m_video">▶ 영상 보기${vid.t ? ` <small>${Math.floor(vid.t / 60)}:${String(vid.t % 60).padStart(2, "0")}부터</small>` : ""}</button>` : ""}
     <label class="fl">카테고리<select id="m_cat">${CATEGORY_ORDER.map((c) => `<option${c === s.cat ? " selected" : ""}>${c}</option>`).join("")}</select></label>
     <label class="fl">내 메모<textarea id="m_memo" placeholder="같이 간 사람, 먹은 메뉴, 별점…">${esc(s.memo || "")}</textarea></label>
     <div class="row"><button class="btn" type="button" id="m_del">삭제</button><button class="btn" type="button" id="m_x">닫기</button><button class="btn primary" type="button" id="m_ok">저장</button></div>`);
+  if ($("m_video")) $("m_video").onclick = () => { closeSheet(); openVideo(s); };
   $("m_x").onclick = closeSheet;
   $("m_ok").onclick = () => { s.cat = $("m_cat").value; s.memo = $("m_memo").value.trim(); s.unsure = false; persist(); closeSheet(); render(); };
   $("m_del").onclick = (e) => {
@@ -334,20 +366,122 @@ function openMore(s) {
 }
 
 async function copyText(t) { try { if (NATIVE?.copy) { NATIVE.copy(t); return true; } await navigator.clipboard.writeText(t); return true; } catch { return false; } }
-$("openSettings").onclick = () => {
+/* ---------- 영상 보기 (앱 안에서 바로 재생) ---------- */
+const vsheet = $("vsheet");
+function stopVideo() {
+  const f = $("vframe");
+  if (f) { try { f.src = "about:blank"; } catch {} } // iframe src를 비워 소리가 계속 나지 않게 해요
+  $("vsheetBody").innerHTML = "";
+}
+function closeVideo() { stopVideo(); if (vsheet.open) vsheet.close(); }
+function openVideo(s) {
+  const vid = videoOf(s); if (!vid) return;
+  const src = `https://www.youtube.com/embed/${vid.id}?autoplay=1&rel=0${vid.t ? `&start=${vid.t}` : ""}`;
+  const watch = `https://www.youtube.com/watch?v=${vid.id}${vid.t ? `&t=${vid.t}s` : ""}`;
+  const ts = vid.t ? ` · ${Math.floor(vid.t / 60)}:${String(vid.t % 60).padStart(2, "0")}부터` : "";
+  $("vsheetBody").innerHTML = `<div class="vhead"><h2>${esc(s.name)} 영상<small>${ts}</small></h2></div>
+    <div class="vframe"><iframe id="vframe" src="${esc(src)}" title="${esc(s.name)} 유튜브 영상" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe></div>
+    <div class="vacts">
+      <a class="btn" href="${esc(watch)}" target="_blank" rel="noopener">유튜브에서 열기</a>
+      <button class="btn primary" type="button" id="v_close">닫기</button>
+    </div>`;
+  if (!vsheet.open) vsheet.showModal();
+  $("v_close").onclick = closeVideo;
+}
+vsheet.addEventListener("click", (e) => { if (e.target === vsheet) closeVideo(); });
+vsheet.addEventListener("close", stopVideo); // Esc·뒤로가기로 닫아도 소리가 멈춰요
+
+/* ---------- 설정 ---------- */
+function gStatus() {
+  if (!settings.geminiKey) return { cls: "", text: "키 없음" };
+  const c = settings.geminiChecked, model = settings.geminiModel || DEFAULT_GEMINI_MODEL;
+  if (c && c.ok && c.model === model) return { cls: "ok", text: "연결 확인됨" };
+  return { cls: "", text: "키 저장됨 · 확인 전" };
+}
+function setGStatus(st) { const e = $("s_gstate"); if (!e) return; e.className = "pill " + (st.cls || ""); e.textContent = st.text; }
+
+$("openSettings").onclick = () => openSettings("ai");
+function openSettings(tab = "ai") {
   const appVer = NATIVE?.appVersion ? NATIVE.appVersion() : "";
+  const model = settings.geminiModel || DEFAULT_GEMINI_MODEL;
+  const st = gStatus();
   openSheet(`<h2>설정</h2>
-    <div class="sec first"><h3>업데이트</h3><p>화면 <code>${esc(CFG.webVersion)}</code>${appVer ? ` · 앱 <code>${esc(appVer)}</code>` : ""}</p>
-      <div class="row tight">${NATIVE?.checkUpdate ? '<button class="btn" type="button" id="s_upd">앱 업데이트 확인</button>' : ""}<button class="btn" type="button" id="s_reload">화면 새로고침</button></div><p id="s_updmsg"></p></div>
-    <div class="sec"><h3>백업</h3><p>맛집 ${spots.length}곳을 복사해 두거나, 복사한 백업을 붙여 넣어 되살려요.</p>
-      <div class="row tight"><button class="btn" type="button" id="s_export">백업 복사</button><button class="btn" type="button" id="s_import">백업 붙여넣기</button></div>
-      <label class="fl" id="s_impw" hidden><textarea id="s_imp" placeholder="백업 내용"></textarea></label></div>
-    <details class="sec"><summary>고급 설정</summary>
-      <label class="fl">카카오 JavaScript 키${CFG.kakaoKey ? " (비워 두면 기본 키)" : ""}<input id="s_kakao" value="${esc(settings.kakaoKey || "")}" autocomplete="off"></label>
-      <label class="fl">Claude API 키 (선택 — 설명란에 정보가 없는 영상도 찾아줘요, 사용량만큼 요금)<input id="s_claude" type="password" value="${esc(settings.claudeKey || "")}" placeholder="sk-ant-..." autocomplete="off"></label>
-      <button class="btn" type="button" id="s_save">키 저장</button></details>
+    <div class="tabs" role="tablist" aria-label="설정 구분">
+      <button type="button" role="tab" data-tab="ai" aria-selected="${tab === "ai"}">AI 연결</button>
+      <button type="button" role="tab" data-tab="backup" aria-selected="${tab === "backup"}">백업</button>
+      <button type="button" role="tab" data-tab="app" aria-selected="${tab === "app"}">앱·기타</button>
+    </div>
+    <section class="pane" data-pane="ai"${tab === "ai" ? "" : " hidden"}>
+      <div class="sec first">
+        <h3>Gemini AI <span class="pill ${st.cls}" id="s_gstate">${esc(st.text)}</span></h3>
+        <p>Gemini API 키를 넣으면 영상 설명란에 가게 정보가 없어도 <b>영상·음성 내용을 직접 살펴</b> 맛집을 찾아요.</p>
+        <label class="fl">Gemini API 키<input id="s_gemini" type="password" value="${esc(settings.geminiKey || "")}" placeholder="AIza..." autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <p class="hintline">키 발급 → <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a><br>키는 이 기기에만 저장되고 Google(generativelanguage.googleapis.com)로만 보내요.</p>
+        <label class="fl">모델<select id="s_gmodel">${GEMINI_MODELS.map((m) => `<option value="${esc(m.id)}"${m.id === model ? " selected" : ""}>${esc(m.label)}</option>`).join("")}</select></label>
+        <div class="row tight">
+          <button class="btn primary" type="button" id="s_gsave">키 저장</button>
+          <button class="btn" type="button" id="s_gtest">연결 테스트</button>
+          <button class="btn" type="button" id="s_gdel">키 삭제</button>
+        </div>
+        <p id="s_gmsg" class="hintline" role="status"></p>
+      </div>
+      <details class="sec"><summary>Claude API 키 · 카카오 JavaScript 키 (고급 설정)</summary>
+        <label class="fl">카카오 JavaScript 키${CFG.kakaoKey ? " (비워 두면 기본 키)" : ""}<input id="s_kakao" value="${esc(settings.kakaoKey || "")}" autocomplete="off"></label>
+        <label class="fl">Claude API 키 (선택 — 설명란에 정보가 없는 영상도 찾아줘요, 사용량만큼 요금)<input id="s_claude" type="password" value="${esc(settings.claudeKey || "")}" placeholder="sk-ant-..." autocomplete="off"></label>
+        <button class="btn" type="button" id="s_save">키 저장</button>
+      </details>
+    </section>
+    <section class="pane" data-pane="backup"${tab === "backup" ? "" : " hidden"}>
+      <div class="sec first"><h3>백업</h3><p>맛집 ${spots.length}곳을 복사해 두거나, 복사한 백업을 붙여 넣어 되살려요.</p>
+        <div class="row tight"><button class="btn" type="button" id="s_export">백업 복사</button><button class="btn" type="button" id="s_import">백업 붙여넣기</button></div>
+        <label class="fl" id="s_impw" hidden><textarea id="s_imp" placeholder="백업 내용"></textarea></label>
+      </div>
+    </section>
+    <section class="pane" data-pane="app"${tab === "app" ? "" : " hidden"}>
+      <div class="sec first"><h3>업데이트</h3><p>화면 <code>${esc(CFG.webVersion)}</code>${appVer ? ` · 앱 <code>${esc(appVer)}</code>` : ""}</p>
+        <div class="row tight">${NATIVE?.checkUpdate ? '<button class="btn" type="button" id="s_upd">앱 업데이트 확인</button>' : ""}<button class="btn" type="button" id="s_reload">화면 새로고침</button></div><p id="s_updmsg"></p>
+      </div>
+    </section>
     <div class="row"><button class="btn primary" type="button" id="s_x">닫기</button></div>`);
+
+  const body = $("sheetBody");
+  body.querySelectorAll(".tabs [role=tab]").forEach((b) => b.onclick = () => {
+    body.querySelectorAll(".tabs [role=tab]").forEach((x) => x.setAttribute("aria-selected", x === b));
+    body.querySelectorAll(".pane").forEach((p) => { p.hidden = p.dataset.pane !== b.dataset.tab; });
+  });
+  const gmsg = (text, cls = "") => { const e = $("s_gmsg"); if (e) { e.textContent = text; e.className = "hintline " + cls; } };
+  const gInputs = () => ({ key: $("s_gemini").value.trim(), model: $("s_gmodel").value || DEFAULT_GEMINI_MODEL });
+
   $("s_x").onclick = closeSheet;
+  $("s_gsave").onclick = () => {
+    const { key, model: m } = gInputs();
+    if (!key) { gmsg("Gemini API 키를 먼저 넣어 주세요.", "warn"); $("s_gemini").focus(); return; }
+    const changed = key !== (settings.geminiKey || "") || m !== (settings.geminiModel || DEFAULT_GEMINI_MODEL);
+    settings = { ...settings, geminiKey: key, geminiModel: m, geminiChecked: changed ? null : settings.geminiChecked };
+    save(KEY.set, settings);
+    setGStatus(gStatus()); gmsg("저장했어요. '연결 테스트'로 잘 되는지 확인해 보세요.", "okmsg");
+  };
+  $("s_gtest").onclick = async () => {
+    const { key, model: m } = gInputs();
+    if (!key) { gmsg("Gemini API 키를 먼저 넣어 주세요.", "warn"); $("s_gemini").focus(); return; }
+    $("s_gtest").disabled = true; gmsg("확인 중…");
+    try {
+      const r = await testGemini({ apiKey: key, model: m });
+      settings = { ...settings, geminiKey: key, geminiModel: m, geminiChecked: { ok: true, model: r.model, at: Date.now() } };
+      save(KEY.set, settings);
+      setGStatus(gStatus());
+      gmsg(`연결됐어요 · ${r.model}${r.displayName ? ` (${r.displayName})` : ""} · ${r.ms}ms`, "okmsg");
+    } catch (err) { gmsg(err.userMessage || err.message || String(err), "warn"); }
+    finally { if ($("s_gtest")) $("s_gtest").disabled = false; }
+  };
+  $("s_gdel").onclick = (e) => {
+    if (!e.target.dataset.sure) { e.target.dataset.sure = "1"; e.target.textContent = "한 번 더 누르면 삭제"; return; }
+    settings = { ...settings, geminiKey: "", geminiChecked: null };
+    save(KEY.set, settings);
+    $("s_gemini").value = ""; setGStatus(gStatus());
+    e.target.dataset.sure = ""; e.target.textContent = "키 삭제";
+    gmsg("Gemini API 키를 지웠어요.");
+  };
   $("s_save").onclick = () => {
     const k = $("s_kakao").value.trim(), changed = k !== (settings.kakaoKey || "");
     settings = { ...settings, kakaoKey: k, claudeKey: $("s_claude").value.trim() }; save(KEY.set, settings); closeSheet();
@@ -365,7 +499,7 @@ $("openSettings").onclick = () => {
   };
   $("s_reload").onclick = reloadFresh;
   if ($("s_upd")) $("s_upd").onclick = () => { $("s_updmsg").textContent = "확인 중…"; NATIVE.checkUpdate(true); };
-};
+}
 window.matjipUpdateMessage = (m) => { const e = $("s_updmsg"); if (e) e.textContent = m; };
 function reloadFresh() { if (NATIVE?.reloadFresh) NATIVE.reloadFresh(); else location.replace(location.pathname + "?v=" + Date.now()); }
 
