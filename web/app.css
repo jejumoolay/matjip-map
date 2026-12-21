@@ -59,7 +59,8 @@ body.map-full #map{height:100%;border-radius:0}
 body.map-full .mapbtn{top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left))}
 .mapempty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;color:var(--mute);font-size:15px}
 .mapempty b{color:var(--ink);display:block;font-size:18px;margin-bottom:6px}
-.pin{transform:translate(-50%,-100%);display:flex;flex-direction:column;align-items:center;cursor:pointer;font-family:"Pretendard Variable",Pretendard,sans-serif}
+/* CustomOverlay(yAnchor:1)가 이미 마커를 좌표 위에 고정하므로 transform을 또 주지 않아요(이중 이동 방지) */
+.pin{display:flex;flex-direction:column;align-items:center;cursor:pointer;font-family:"Pretendard Variable",Pretendard,sans-serif}
 .pin span{background:#111;color:#fff;font-size:12.5px;font-weight:700;padding:4px 9px;border-radius:10px;white-space:nowrap;border:2px solid var(--c);box-shadow:0 2px 6px rgba(0,0,0,.35)}
 .pin i{width:12px;height:12px;border-radius:50%;background:var(--c);border:2px solid #fff;margin-top:3px;box-shadow:0 1px 4px rgba(0,0,0,.4)}
 .pin.sel span{background:var(--c);transform:scale(1.12)}
@@ -179,3 +180,10 @@ details.sec summary{cursor:pointer;font-weight:700;margin-bottom:12px}
 .vacts{display:flex;gap:10px;margin-top:14px}
 .vacts .btn{flex:1;text-decoration:none;color:var(--ink)}
 .vacts .btn.primary{color:#111}
+/* v4: 지역별 시·군 하위 카테고리 */
+.chips.subchips{gap:8px;padding:0 2px 14px;margin-top:-6px}
+.subchip{flex:none;height:40px;border-radius:20px;border:1px solid var(--line);background:var(--card);padding:0 15px;font-weight:700;font-size:14.5px;display:flex;gap:6px;align-items:center;color:var(--ink)}
+.subchip small{color:var(--mute);font-weight:600}
+.subchip[aria-pressed=true]{background:rgba(255,90,60,.18);border-color:var(--accent);color:#ffe2dc}
+.subchip[aria-pressed=true] small{color:#ffb4a6}
+.subchip:active{transform:scale(.97)}

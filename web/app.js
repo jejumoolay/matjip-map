@@ -29,7 +29,7 @@ if (!spots) { // 이전 버전 데이터 옮기기
 const persist = () => save(KEY.spots, spots);
 const kakaoKey = () => settings.kakaoKey || CFG.kakaoKey;
 
-let view = "cat", filter = "all", selId = null;
+let view = "cat", filter = "all", subFilter = "all", selId = null;
 
 /* ---------- 카카오 ---------- */
 let map, places, geocoder, overlays = [], kakaoReady;
@@ -350,28 +350,61 @@ function pickPlace(hits, url, v) {
 }
 
 /* ---------- 화면 ---------- */
-const groupKey = (s) => view === "cat" ? s.cat : s.sido || "기타";
+// 지역 정보: 저장된 sido·sigungu가 없으면 주소에서 계산하고, 정말 알 수 없으면 '기타'
+function areaOf(s) {
+  const r = regionOf(s.addr || "");
+  const sido = String(s.sido || "").trim() || r.sido || "기타";
+  const sigungu = String(s.sigungu || "").trim() || r.sigungu || "기타";
+  return { sido, sigungu };
+}
+const groupKey = (s) => view === "cat" ? s.cat : areaOf(s).sido;
 function groups() {
   const g = new Map();
   for (const s of spots) { const k = groupKey(s); if (!g.has(k)) g.set(k, []); g.get(k).push(s); }
   const order = view === "cat" ? (k) => CATEGORY_ORDER.indexOf(k) : (k) => -g.get(k).length;
   return [...g.entries()].sort((a, b) => order(a[0]) - order(b[0]) || a[0].localeCompare(b[0], "ko"));
 }
-const visible = () => filter === "all" ? spots : filter === "visited" ? spots.filter((s) => s.visited) : spots.filter((s) => groupKey(s) === filter);
+function visible() {
+  const base = filter === "all" ? spots : filter === "visited" ? spots.filter((s) => s.visited) : spots.filter((s) => groupKey(s) === filter);
+  if (view !== "region" || subFilter === "all") return base;
+  return base.filter((s) => { const a = areaOf(s); return a.sido === filter && a.sigungu === subFilter; });
+}
+
+/* 지역별: 선택한 시·도 안의 시·군 목록과 개수 */
+function subGroups() {
+  if (view !== "region" || filter === "all" || filter === "visited") return [];
+  const m = new Map();
+  for (const s of spots) {
+    const a = areaOf(s);
+    if (a.sido !== filter) continue;
+    m.set(a.sigungu, (m.get(a.sigungu) || 0) + 1);
+  }
+  return [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "ko"));
+}
+function drawSubChips() {
+  const el = $("subchips");
+  const subs = subGroups();
+  if (!subs.length) { subFilter = "all"; el.hidden = true; el.innerHTML = ""; return; }
+  if (subFilter !== "all" && !subs.some(([k]) => k === subFilter)) subFilter = "all";
+  const total = subs.reduce((n, [, c]) => n + c, 0);
+  el.hidden = false;
+  el.innerHTML = [["all", "전체", total], ...subs.map(([sg, n]) => [sg, sg, n])].map(([k, l, n]) =>
+    `<button type="button" class="subchip" data-s="${esc(k)}" aria-pressed="${subFilter === k}">${esc(l)} <small>${n}</small></button>`).join("");
+}
 
 function drawChips() {
   const g = groups();
-  if (filter !== "all" && filter !== "visited" && !g.some(([k]) => k === filter)) filter = "all";
+  if (filter !== "all" && filter !== "visited" && !g.some(([k]) => k === filter)) { filter = "all"; subFilter = "all"; }
   $("chips").innerHTML = [["all", "전체", spots.length], ...g.map(([k, l]) => [k, k, l.length]), ["visited", "다녀옴", spots.filter((s) => s.visited).length]]
     .map(([k, l, n]) => `<button class="chip" data-f="${esc(k)}" aria-pressed="${filter === k}">${view === "cat" && COLORS[k] ? `<i style="background:${COLORS[k]}"></i>` : ""}${esc(l)} <small>${n}</small></button>`).join("");
 }
 function itemHTML(s) {
-  const v = httpsOnly(s.vurl), vid = videoOf(s);
+  const v = httpsOnly(s.vurl), vid = videoOf(s), area = areaOf(s);
   const sub = (s.kcat || "").split(" > ").slice(-1)[0];
   return `<article class="item${s.id === selId ? " sel" : ""}" id="i_${esc(s.id)}" data-id="${esc(s.id)}">
     <div class="ihead" data-a="sel"><i style="background:${COLORS[s.cat] || COLORS["기타"]}"></i><h3>${esc(s.name)}</h3>
       ${s.visited ? '<span class="tag ok">다녀옴</span>' : ""}${s.unsure ? '<span class="tag">확인 필요</span>' : ""}</div>
-    <div class="meta">${esc(view === "cat" ? `${s.sido || ""} ${s.sigungu || ""}` : s.cat)}${sub && sub !== s.cat ? " · " + esc(sub) : ""}${s.addr ? ` · ${esc(s.addr)}` : ""}</div>
+    <div class="meta">${esc(view === "cat" ? `${area.sido} ${area.sigungu}` : s.cat)}${sub && sub !== s.cat ? " · " + esc(sub) : ""}${s.addr ? ` · ${esc(s.addr)}` : ""}</div>
     ${s.summary ? `<p class="note">${esc(s.summary)}</p>` : ""}
     ${s.menus?.length ? `<ul class="menus">${s.menus.map((m) => `<li>${esc(m)}</li>`).join("")}</ul>` : ""}
     ${s.hours || s.phone ? `<div class="meta">${s.hours ? "🕒 " + esc(s.hours) : ""}${s.hours && s.phone ? " · " : ""}${s.phone ? esc(s.phone) : ""}</div>` : ""}
@@ -393,7 +426,8 @@ function drawGroups() {
   }
   const g = groups().filter(([k]) => filter === "all" || filter === "visited" || k === filter);
   $("groups").innerHTML = g.map(([k, list]) => {
-    const items = filter === "visited" ? list.filter((s) => s.visited) : list;
+    let items = filter === "visited" ? list.filter((s) => s.visited) : list;
+    if (view === "region" && subFilter !== "all") items = items.filter((s) => areaOf(s).sigungu === subFilter);
     if (!items.length) return "";
     const sub = view === "region" ? subgroups(items) : [["", items]];
     return `<section class="group"><h2>${view === "cat" ? `<i style="background:${COLORS[k] || COLORS["기타"]}"></i>` : ""}${esc(k)} <small>${items.length}곳</small></h2>
@@ -402,13 +436,13 @@ function drawGroups() {
 }
 function subgroups(list) {
   const m = new Map();
-  for (const s of list) { const k = s.sigungu || "기타"; if (!m.has(k)) m.set(k, []); m.get(k).push(s); }
+  for (const s of list) { const k = areaOf(s).sigungu; if (!m.has(k)) m.set(k, []); m.get(k).push(s); }
   return [...m.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], "ko"));
 }
 function drawSel() {
   const s = spots.find((x) => x.id === selId);
   $("sel").hidden = !s;
-  if (s) $("sel").innerHTML = `<b>${esc(s.name)}</b> <small>${esc(s.cat)} · ${esc(s.sido || "")} ${esc(s.sigungu || "")}</small>`;
+  if (s) { const a = areaOf(s); $("sel").innerHTML = `<b>${esc(s.name)}</b> <small>${esc(s.cat)} · ${esc(a.sido)} ${esc(a.sigungu)}</small>`; }
 }
 function drawPins() {
   if (!map) return;
@@ -435,10 +469,10 @@ function fit(list) {
 }
 function render() {
   $("nAll").textContent = spots.length;
-  $("nRegion").textContent = new Set(spots.map((s) => s.sido + s.sigungu)).size;
+  $("nRegion").textContent = new Set(spots.map((s) => { const a = areaOf(s); return a.sido + " " + a.sigungu; })).size;
   $("nVisited").textContent = spots.filter((s) => s.visited).length;
   $("byCat").setAttribute("aria-selected", view === "cat"); $("byRegion").setAttribute("aria-selected", view === "region");
-  drawChips(); drawGroups(); drawSel(); drawPins();
+  drawChips(); drawSubChips(); drawGroups(); drawSel(); drawPins();
 }
 function select(id, fromList) {
   selId = id; render();
@@ -448,9 +482,18 @@ function select(id, fromList) {
   else if (!mapFull) $("i_" + id)?.scrollIntoView({ block: "center", behavior: "smooth" }); // 전체화면 지도일 때는 뒤의 목록으로 스크롤하지 않아요
 }
 
-$("byCat").onclick = () => { view = "cat"; filter = "all"; render(); fit(); };
-$("byRegion").onclick = () => { view = "region"; filter = "all"; render(); fit(); };
-$("chips").addEventListener("click", (e) => { const b = e.target.closest(".chip"); if (!b) return; filter = b.dataset.f; render(); fit(); });
+$("byCat").onclick = () => { view = "cat"; filter = "all"; subFilter = "all"; render(); fit(); };
+$("byRegion").onclick = () => { view = "region"; filter = "all"; subFilter = "all"; render(); fit(); };
+$("chips").addEventListener("click", (e) => {
+  const b = e.target.closest(".chip"); if (!b) return;
+  const next = b.dataset.f;
+  if (next !== filter) subFilter = "all"; // 시·도를 바꾸면 시·군 선택은 초기화
+  filter = next; render(); fit();
+});
+$("subchips").addEventListener("click", (e) => {
+  const b = e.target.closest(".subchip"); if (!b) return;
+  subFilter = b.dataset.s; render(); fit();
+});
 $("groups").addEventListener("click", (e) => {
   const el = e.target.closest(".item"), a = e.target.closest("[data-a]")?.dataset.a;
   if (!el || !a) return;
@@ -563,7 +606,9 @@ window.matjipBack = () => {
   if (vsheet.open) { closeVideo(); return true; }
   if (sheet.open) { closeSheet(); return true; }
   if (mapFull) { setMapFull(false); return true; }
-  if (selId || filter !== "all") { selId = null; filter = "all"; render(); fit(); return true; }
+  if (selId) { selId = null; render(); return true; }                      // 1) 가게 선택 해제
+  if (subFilter !== "all") { subFilter = "all"; render(); fit(); return true; } // 2) 시·군 선택 해제
+  if (filter !== "all") { filter = "all"; render(); fit(); return true; }      // 3) 시·도(또는 카테고리) 필터 해제
   return false;
 };
 
