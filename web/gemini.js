@@ -21,6 +21,7 @@ function apiError(status, data, key) {
   const raw = data?.error?.message || "";
   const msg = scrub(raw, key);
   const e = new Error(msg || `HTTP ${status}`);
+  e.status = status;
   if (/API key not valid|API_KEY_INVALID|API key expired/i.test(raw)) e.userMessage = "Gemini API 키가 올바르지 않아요. 설정 → AI 연결에서 키를 확인해 주세요.";
   else if (status === 400) e.userMessage = `Gemini가 요청을 처리하지 못했어요${msg ? `: ${msg}` : ""}`;
   else if (status === 401 || status === 403) e.userMessage = "Gemini API 키가 올바르지 않거나 이 모델을 쓸 권한이 없어요. 설정 → AI 연결에서 키와 모델을 확인해 주세요.";
@@ -160,10 +161,42 @@ export async function extractWithGemini({ apiKey, model = DEFAULT_GEMINI_MODEL, 
   return { restaurants };
 }
 
+// Google 검색 연동(google_search) 전용: 무료 등급에서 최신 모델의 검색 연동이 막힐 때(429) 쓰는 대체 모델
+export const SEARCH_FALLBACK_MODEL = "gemini-2.5-flash-lite";
+
+const SEARCH_LIMITED_MESSAGE = "무료 API 키에서는 Google 검색 연동이 제한돼 있어요. AI Studio에서 결제 계정을 연결(월 5,000건 무료)하시거나, 아래 네이버·카카오맵·구글 검색 버튼을 이용해 주세요.";
+
+/** Google 오류 원문에 무료 등급·검색 연동 제한 단서가 있으면 짧은 원인 한 줄을 뽑아요 (키는 이미 scrub 됨) */
+function searchQuotaHint(err) {
+  const raw = String(err?.message || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean).join(" ");
+  if (!/quota|billing|limit\s*[:=]?\s*0|per\s*day|RPD|search/i.test(raw)) return "";
+  return raw.length > 160 ? raw.slice(0, 157) + "…" : raw;
+}
+
+function searchQuotaError(err, primaryErr) {
+  const hint = searchQuotaHint(err) || searchQuotaHint(primaryErr);
+  const e = new Error(err?.message || "search quota");
+  e.status = err?.status || 429;
+  e.userMessage = `${SEARCH_LIMITED_MESSAGE}${hint ? ` (원인: ${hint})` : ""}`;
+  return e;
+}
+
+/** google_search 요청 본문. 폴백(2.5-flash-lite)은 thinkingConfig 를 지원하지 않을 수 있어 빼고 호출해요 */
+function searchRequestBody(prompt, withThinking) {
+  const generationConfig = { maxOutputTokens: 4096 };
+  if (withThinking) generationConfig.thinkingConfig = { thinkingLevel: "low" };
+  return {
+    contents: [{ role: "user", parts: [{ text: prompt }] }],
+    tools: [{ google_search: {} }], // 구글 검색으로 최신 정보 확인
+    generationConfig,
+  };
+}
+
 /**
  * 가게 하나의 최신 정보를 구글 검색(Google Search grounding)으로 찾아요.
- * 반환: { hours, closed, menus[], parking, summary, phone, sources:[{title, uri}] }
+ * 반환: { hours, closed, menus[], parking, summary, phone, sources:[{title, uri}], usedModel }
  * 일부 모델은 google_search 와 responseSchema 를 같이 못 써서, JSON 블록을 글로 요청하고 parseLoose 로 읽어요.
+ * 선택한 모델이 무료 등급에서 검색 연동을 거부(429)하거나 없으면(404) gemini-2.5-flash-lite 로 1회 자동 재시도해요.
  */
 export async function enrichSpotWithGemini({ apiKey, model = DEFAULT_GEMINI_MODEL, spot }) {
   const name = String(spot?.name || "").trim();
@@ -186,15 +219,29 @@ export async function enrichSpotWithGemini({ apiKey, model = DEFAULT_GEMINI_MODE
 아래 형식의 JSON 하나만 답해:
 {"hours":"","closed":"","menus":[],"parking":"","summary":"","phone":""}`;
 
-  const data = await callApi(`models/${encodeURIComponent(model)}:generateContent`, {
-    apiKey,
-    method: "POST",
-    body: {
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
-      tools: [{ google_search: {} }], // 구글 검색으로 최신 정보 확인
-      generationConfig: { thinkingConfig: { thinkingLevel: "low" }, maxOutputTokens: 4096 },
-    },
-  });
+  let data, usedModel = model;
+  try {
+    data = await callApi(`models/${encodeURIComponent(model)}:generateContent`, {
+      apiKey,
+      method: "POST",
+      body: searchRequestBody(prompt, true),
+    });
+  } catch (err) {
+    if (err?.status !== 429 && err?.status !== 404) throw err;
+    // 선택한 모델의 Google 검색 연동이 무료 등급에서 막혔거나(429) 모델이 없으면(404), 2.5-flash-lite 로 1회만 재시도
+    if (model === SEARCH_FALLBACK_MODEL) throw searchQuotaError(err);
+    try {
+      data = await callApi(`models/${encodeURIComponent(SEARCH_FALLBACK_MODEL)}:generateContent`, {
+        apiKey,
+        method: "POST",
+        body: searchRequestBody(prompt, false),
+      });
+      usedModel = SEARCH_FALLBACK_MODEL;
+    } catch (err2) {
+      if (err2?.status === 429 || err2?.status === 404) throw searchQuotaError(err2, err);
+      throw err2;
+    }
+  }
 
   const cand = data?.candidates?.[0];
   if (!cand) {
@@ -216,7 +263,7 @@ export async function enrichSpotWithGemini({ apiKey, model = DEFAULT_GEMINI_MODE
     if ((!uri && !title) || sources.some((x) => x.uri === uri)) continue;
     sources.push({ title, uri });
   }
-  const info = { hours: str(json.hours), closed: str(json.closed), menus: list(json.menus), parking: str(json.parking), summary: str(json.summary), phone: str(json.phone), sources };
+  const info = { hours: str(json.hours), closed: str(json.closed), menus: list(json.menus), parking: str(json.parking), summary: str(json.summary), phone: str(json.phone), sources, usedModel };
   if (!info.hours && !info.closed && !info.menus.length && !info.parking && !info.summary) {
     const e = new Error("no info");
     e.userMessage = "인터넷에서 이 가게의 정보를 찾지 못했어요. 아래 검색 링크에서 직접 확인해 보세요.";

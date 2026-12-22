@@ -568,7 +568,9 @@ async function enrichSpotFromWeb(s) {
     if (!sheet.open) { showResult(`<p><b>${esc(s.name)}</b> 정보를 인터넷에서 찾아 반영했어요.</p>`); return; } // 기다리는 사이 시트를 닫았을 때
     openMore(s); // 최신 정보로 상세 시트를 바로 다시 그려요
     const m2 = $("m_enrichmsg");
-    if (m2) { m2.textContent = changed ? `인터넷에서 찾은 정보를 반영했어요${r.sources?.length ? ` (출처 ${r.sources.length}곳)` : ""}` : "새로 추가할 정보를 찾지 못했어요. 이미 비슷한 정보가 있어요."; m2.className = "hintline " + (changed ? "okmsg" : ""); }
+    const fbNote = r.usedModel && r.usedModel !== (settings.geminiModel || DEFAULT_GEMINI_MODEL) ? ` · ${r.usedModel}` : "";
+    const okTail = r.sources?.length ? ` (출처 ${r.sources.length}곳${fbNote})` : fbNote ? ` (${r.usedModel})` : "";
+    if (m2) { m2.textContent = changed ? `인터넷에서 찾은 정보를 반영했어요${okTail}` : "새로 추가할 정보를 찾지 못했어요. 이미 비슷한 정보가 있어요."; m2.className = "hintline " + (changed ? "okmsg" : ""); }
   } catch (err) {
     btn.disabled = false; msg.className = "hintline warn"; msg.textContent = err.userMessage || err.message || String(err);
   }
