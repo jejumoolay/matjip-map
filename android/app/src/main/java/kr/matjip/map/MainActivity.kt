@@ -5,11 +5,19 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.SystemClock
+import android.provider.MediaStore
+import android.provider.Settings
+import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
@@ -22,7 +30,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import org.json.JSONObject
+import java.io.File
 
 class MainActivity : Activity() {
 
@@ -46,7 +56,7 @@ class MainActivity : Activity() {
             addView(web, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
         setContentView(root)
-        updater = Updater(this) { msg -> sendToPage("matjipUpdateMessage", msg) }
+        updater = Updater(this, web)
 
         web.settings.apply {
             javaScriptEnabled = true
@@ -70,10 +80,15 @@ class MainActivity : Activity() {
         }
         chrome = object : WebChromeClient() {
             override fun onShowFileChooser(view: WebView, cb: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
+                // 백업 JSON 불러오기 전용 — 파일 관리자마다 MIME 형식이 달라서 */* 로 고르게 해요.
                 fileCallback?.onReceiveValue(null)
                 fileCallback = cb
                 return try {
-                    startActivityForResult(params.createIntent().putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), REQ_FILES)
+                    val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    }
+                    startActivityForResult(Intent.createChooser(intent, "백업 파일 고르기"), REQ_FILES)
                     true
                 } catch (e: ActivityNotFoundException) {
                     fileCallback = null; false
@@ -102,7 +117,6 @@ class MainActivity : Activity() {
 
         val shared = sharedText(intent)
         web.loadUrl(if (shared != null) BuildConfig.WEB_URL + "?share=" + Uri.encode(shared) else BuildConfig.WEB_URL)
-        updater.check(manual = false)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -177,12 +191,105 @@ class MainActivity : Activity() {
     inner class Bridge {
         @JavascriptInterface fun appVersion(): String = BuildConfig.VERSION_NAME
 
+        /** 앱 버전 이름·코드 (JSON) — 웹 업데이트 확인에 사용 */
+        @JavascriptInterface fun getAppVersion(): String {
+            val o = JSONObject()
+            o.put("versionName", BuildConfig.VERSION_NAME)
+            o.put("versionCode", BuildConfig.VERSION_CODE)
+            return o.toString()
+        }
+
+        /** 새 버전 APK 내려받아 설치 창 열기 (주소는 GitHub Releases·리다이렉트 호스트만 허용) */
+        @JavascriptInterface fun downloadAndInstallApk(url: String, fileName: String) = updater.downloadAndInstall(url, fileName)
+
         @JavascriptInterface fun copy(text: String) {
             val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("맛집 지도", text))
         }
 
-        @JavascriptInterface fun checkUpdate(manual: Boolean) = updater.check(manual)
+        /** 백업 JSON(base64)을 휴대폰 '다운로드' 폴더에 저장하고 저장 위치를 돌려줘요 */
+        @JavascriptInterface fun saveBase64File(fileName: String, base64: String, mime: String): String {
+            val safeName = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "matjip-map-backup.json" }
+            val type = mime.ifBlank { "application/octet-stream" }
+            val bytes = Base64.decode(base64, Base64.DEFAULT)
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, type)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    val resolver = contentResolver
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IllegalStateException("저장 위치를 만들지 못했어요")
+                    resolver.openOutputStream(uri)?.use { it.write(bytes) }
+                        ?: throw IllegalStateException("파일을 쓰지 못했어요")
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    "Downloads/$safeName"
+                } else {
+                    val canPublic = checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+                    val dir = if (canPublic) {
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    } else {
+                        getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+                    }
+                    if (!dir.exists()) dir.mkdirs()
+                    val f = File(dir, safeName)
+                    f.writeBytes(bytes)
+                    if (canPublic) MediaScannerConnection.scanFile(this@MainActivity, arrayOf(f.absolutePath), arrayOf(type)) { _, _ -> }
+                    f.absolutePath
+                }
+            } catch (e: Exception) {
+                throw IllegalStateException(e.message ?: "저장하지 못했어요")
+            }
+        }
+
+        /** 백업 JSON을 cacheDir/exports 에 쓰고 안드로이드 공유 시트로 보내요 */
+        @JavascriptInterface fun shareBase64File(fileName: String, base64: String, mime: String): String {
+            val safeName = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "matjip-map-backup.json" }
+            val type = mime.ifBlank { "application/octet-stream" }
+            val dir = File(cacheDir, "exports")
+            if (!dir.exists()) dir.mkdirs()
+            try {
+                val old = System.currentTimeMillis() - 24 * 3600 * 1000L
+                dir.listFiles()?.forEach { f -> if (f.isFile && f.lastModified() < old) f.delete() }
+            } catch (_: Exception) {}
+            val file = File(dir, safeName)
+            file.writeBytes(Base64.decode(base64, Base64.DEFAULT))
+            val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.files", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                this.type = type
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, safeName)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                clipData = ClipData.newUri(contentResolver, safeName, uri)
+            }
+            try {
+                runOnUiThread {
+                    try {
+                        startActivity(Intent.createChooser(intent, "맛집 지도 백업 공유"))
+                    } catch (e: Exception) {
+                        Toast.makeText(this@MainActivity, "공유 시트를 열지 못했어요", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                return "공유 시트"
+            } catch (e: Exception) {
+                throw IllegalStateException(e.message ?: "공유하지 못했어요")
+            }
+        }
+
+        /** 외부 브라우저에서 링크 열기 (http/https만 허용) */
+        @JavascriptInterface fun openExternal(url: String) {
+            try {
+                val u = Uri.parse(url)
+                if (u.scheme == "https" || u.scheme == "http") runOnUiThread { openExternal(u) }
+            } catch (_: Exception) {}
+        }
+
+        @JavascriptInterface fun openUrl(url: String) = openExternal(url)
 
         @JavascriptInterface fun fetchVideo(url: String, callbackId: String) {
             kotlin.concurrent.thread {

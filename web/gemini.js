@@ -4,31 +4,52 @@
 // - API 키는 코드에 넣지 않고 localStorage(설정)에만 저장해요.
 const BASE = "https://generativelanguage.googleapis.com/v1beta";
 
-// 2026-12 기준 Gemini 공식 문서에서 유튜브 URL(file_data.file_uri) 입력을 지원하는 모델들
-// (gemini-2.5-flash는 문서상 단종되어 gemini-3.5-flash-lite로 자동 연결돼요)
+// 2026-12 기준 Gemini 현역 모델 (gemini-2.5-* · gemini-2.0-* 는 2026-12-01 폐기됨)
+// 설정의 '사용 가능한 모델 목록 불러오기'(ListModels)로 gemini-helium · gemini-4-* 등도 고를 수 있어요.
 export const GEMINI_MODELS = [
-  { id: "gemini-helium", label: "Gemini Helium · 추천 (빠르고 똑똑, 무료 등급 가능)" },
-  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite · 가장 빠르고 저렴 (무료 등급 가능)" },
-  { id: "gemini-4-neon", label: "Gemini 4 Neon · 더 깊은 추론 (유료 등급)" },
-  { id: "gemini-4-carbon", label: "Gemini 4 Carbon · 가장 깊은 추론 (유료 등급)" },
+  { id: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite · 기본 (빠르고 경제적)" },
+  { id: "gemini-3.6-flash", label: "gemini-3.6-flash · 균형형" },
+  { id: "gemini-3.8-flash", label: "gemini-3.8-flash · 고성능" },
 ];
-export const DEFAULT_GEMINI_MODEL = "gemini-helium";
+export const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+export const PREFERRED_GEMINI_MODELS = GEMINI_MODELS.map((m) => m.id);
 
-// 오류 문구에 API 키가 섞여 나오지 않게 지워요
-const scrub = (text, key) => (key ? String(text || "").split(key).join("***") : String(text || ""));
+// 폐기된 Gemini 1.x/2.x (gemini-2.5-flash, gemini-2.5-flash-lite, gemini-2.0-flash 등)
+const DEPRECATED_MODEL_RE = /^gemini-[12](?:[.\-]|$)/i;
+export const isDeprecatedGeminiModel = (id) => DEPRECATED_MODEL_RE.test(String(id ?? "").trim());
+// 저장된 설정이 구형 모델이거나 예전 기본값(gemini-helium, 무료 검색 연동 제한)이면 새 기본 모델로 옮겨요.
+export const shouldMigrateGeminiModel = (id) => {
+  const s = String(id ?? "").trim();
+  return isDeprecatedGeminiModel(s) || /^gemini-helium$/i.test(s);
+};
+
+// 오류 문구에 API 키가 섞여 나오지 않게 지워요 (AQ. 키 · AIza 키 모두)
+const scrub = (text, key) => {
+  let s = String(text || "");
+  if (key) s = s.split(key).join("***");
+  return s.replace(/AQ\.[A-Za-z0-9._\-]{8,}/g, "AQ.•••").replace(/AIza[0-9A-Za-z_\-]{8,}/g, "AIza•••");
+};
+/** 오류 본문에서 첫 줄만 120자까지 (키는 가림) */
+const firstLine = (text, max = 120) => {
+  const line = String(text || "").split(/\r?\n/).map((s) => s.trim()).find(Boolean) || "";
+  return line.length > max ? line.slice(0, max - 1).trimEnd() + "…" : line;
+};
+const AQ_HINT = "새로 만든 AQ. 키는 1분 뒤 다시 시도하거나 AI Studio 상세 화면의 'Copy key'로 전체 키를 복사했는지 확인해 주세요.";
 
 function apiError(status, data, key) {
   const raw = data?.error?.message || "";
   const msg = scrub(raw, key);
+  const detail = firstLine(msg, 120);
   const e = new Error(msg || `HTTP ${status}`);
   e.status = status;
-  if (/API key not valid|API_KEY_INVALID|API key expired/i.test(raw)) e.userMessage = "Gemini API 키가 올바르지 않아요. 설정 → AI 연결에서 키를 확인해 주세요.";
-  else if (status === 400) e.userMessage = `Gemini가 요청을 처리하지 못했어요${msg ? `: ${msg}` : ""}`;
-  else if (status === 401 || status === 403) e.userMessage = "Gemini API 키가 올바르지 않거나 이 모델을 쓸 권한이 없어요. 설정 → AI 연결에서 키와 모델을 확인해 주세요.";
-  else if (status === 404) e.userMessage = "이 모델은 지금 이 키로 쓸 수 없어요. 설정 → AI 연결에서 다른 모델을 골라 보세요.";
+  if (/API key not valid|API_KEY_INVALID|API key expired/i.test(raw)) e.userMessage = `Gemini API 키가 올바르지 않아요. 설정 → AI 연결에서 키를 확인해 주세요. ${AQ_HINT}`;
+  else if (status === 400) e.userMessage = `Gemini가 요청을 처리하지 못했어요${detail ? `: ${detail}` : ""}`;
+  else if (status === 401) e.userMessage = `Gemini API 키에 권한이 없어요. ${AQ_HINT}`;
+  else if (status === 403) e.userMessage = "Gemini API 키가 올바르지 않거나 이 모델을 쓸 권한이 없어요. 설정 → AI 연결에서 키와 모델을 확인해 주세요.";
+  else if (status === 404) e.userMessage = `이 모델은 지금 이 키로 쓸 수 없어요.${detail ? ` (${detail})` : ""} 설정 → AI 연결에서 '사용 가능한 모델 목록 불러오기'를 눌러 보세요.`;
   else if (status === 429) e.userMessage = "Gemini 사용량 한도에 걸렸어요. 잠시 후 다시 시도하거나 다른 모델을 골라 보세요.";
   else if (status >= 500) e.userMessage = "Gemini 서버가 잠시 바빠요. 잠시 후 다시 시도해 주세요.";
-  else e.userMessage = `Gemini API 오류(${status})${msg ? `: ${msg}` : ""}`;
+  else e.userMessage = `Gemini API 오류(${status})${detail ? `: ${detail}` : ""}`;
   return e;
 }
 
@@ -49,6 +70,48 @@ async function callApi(path, { apiKey, method = "GET", body }) {
   try { data = await res.json(); } catch {}
   if (!res.ok) throw apiError(res.status, data, apiKey);
   return data;
+}
+
+/* ---------- 모델 목록 (ListModels) ---------- */
+/** 모델 id에서 버전(주.부)을 뽑아요. 숫자 없는 이름(gemini-helium 등)은 가장 최신 세대로 봐요. */
+function modelRank(id) {
+  const m = /^gemini-(\d+)(?:\.(\d+))?/i.exec(id);
+  if (!m) return { major: 99, minor: 0 };
+  return { major: Number(m[1]), minor: m[2] ? Number(m[2]) : 0 };
+}
+/** 최신순 정렬: 버전 높은 순 → 정식 버전 먼저(preview 뒤로) → 이름순 */
+export function sortGeminiModelsNewestFirst(ids) {
+  return (Array.isArray(ids) ? ids : []).slice().sort((a, b) => {
+    const ra = modelRank(a), rb = modelRank(b);
+    if (ra.major !== rb.major) return rb.major - ra.major;
+    if (ra.minor !== rb.minor) return rb.minor - ra.minor;
+    const pa = /preview/i.test(a) ? 1 : 0, pb = /preview/i.test(b) ? 1 : 0;
+    if (pa !== pb) return pa - pb;
+    return a.localeCompare(b);
+  });
+}
+/** 내 키의 목록에서 쓸 가장 적합한 모델: 3.5-flash-lite > 3.6-flash > 3.8-flash > 첫 번째 flash */
+export function pickBestGeminiModel(ids) {
+  const list = Array.isArray(ids) ? ids : [];
+  if (!list.length) return "";
+  for (const p of PREFERRED_GEMINI_MODELS) if (list.includes(p)) return p;
+  return list.find((id) => /flash/i.test(id)) || list[0];
+}
+/** 이 키로 generateContent를 쓸 수 있는 모델 목록을 불러와요 (최신순) */
+export async function listGeminiModels({ apiKey }) {
+  const data = await callApi("models?pageSize=1000", { apiKey });
+  const models = Array.isArray(data?.models) ? data.models : [];
+  const ids = [], seen = new Set();
+  for (const m of models) {
+    if (!m || !Array.isArray(m.supportedGenerationMethods) || !m.supportedGenerationMethods.includes("generateContent")) continue;
+    const id = String(m.name || "").replace(/^models\//, "").trim();
+    if (!/^gemini-/i.test(id)) continue; // gemma 등 비-Gemini 계열 제외
+    if (/tts|image|embedding|embed|live|transcribe|audio|robotics|computer-use|computer_use|veo|imagen|aqa/i.test(id)) continue;
+    if (isDeprecatedGeminiModel(id)) continue; // 2026-12 폐기된 1.x/2.x 제외
+    if (seen.has(id)) continue;
+    seen.add(id); ids.push(id);
+  }
+  return { models: sortGeminiModelsNewestFirst(ids) };
 }
 
 /** 키와 모델이 실제로 쓸 수 있는지 확인해요 (토큰을 쓰지 않는 모델 정보 조회) */
@@ -161,8 +224,8 @@ export async function extractWithGemini({ apiKey, model = DEFAULT_GEMINI_MODEL, 
   return { restaurants };
 }
 
-// Google 검색 연동(google_search) 전용: 무료 등급에서 최신 모델의 검색 연동이 막힐 때(429) 쓰는 대체 모델
-export const SEARCH_FALLBACK_MODEL = "gemini-2.5-flash-lite";
+// Google 검색 연동(google_search) 전용: 고른 모델의 검색 연동이 막힐 때(429/404) 한 번 다시 시도하는 대체 모델
+export const SEARCH_FALLBACK_MODEL = "gemini-3.5-flash-lite";
 
 const SEARCH_LIMITED_MESSAGE = "무료 API 키에서는 Google 검색 연동이 제한돼 있어요. AI Studio에서 결제 계정을 연결(월 5,000건 무료)하시거나, 아래 네이버·카카오맵·구글 검색 버튼을 이용해 주세요.";
 
@@ -228,7 +291,7 @@ export async function enrichSpotWithGemini({ apiKey, model = DEFAULT_GEMINI_MODE
     });
   } catch (err) {
     if (err?.status !== 429 && err?.status !== 404) throw err;
-    // 선택한 모델의 Google 검색 연동이 무료 등급에서 막혔거나(429) 모델이 없으면(404), 2.5-flash-lite 로 1회만 재시도
+    // 고른 모델의 Google 검색 연동이 무료 등급에서 막혔거나(429) 모델이 없으면(404), 기본 모델로 1회만 재시도
     if (model === SEARCH_FALLBACK_MODEL) throw searchQuotaError(err);
     try {
       data = await callApi(`models/${encodeURIComponent(SEARCH_FALLBACK_MODEL)}:generateContent`, {

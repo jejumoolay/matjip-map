@@ -1,6 +1,7 @@
 // 맛집 지도 — 유튜브 링크를 넣고 '정리'를 누르면 맛집을 찾아 카테고리·지역별로 정리해요.
 import { extractCandidates, regionHints, categorize, regionOf, CATEGORY_ORDER } from "./extract.js";
-import { GEMINI_MODELS, DEFAULT_GEMINI_MODEL, testGemini, extractWithGemini, enrichSpotWithGemini } from "./gemini.js";
+import { GEMINI_MODELS, DEFAULT_GEMINI_MODEL, shouldMigrateGeminiModel, testGemini, listGeminiModels, pickBestGeminiModel, sortGeminiModelsNewestFirst, extractWithGemini, enrichSpotWithGemini } from "./gemini.js";
+import * as Updater from "./updater.js";
 
 const CFG = Object.assign({ kakaoKey: "", repo: "", webVersion: "dev" }, window.MATJIP_CONFIG || {});
 const NATIVE = window.MatjipApp || null; // 안드로이드 앱 안에서만 있어요
@@ -10,6 +11,10 @@ const COLORS = { "한식": "#ff5a3c", "고기·구이": "#e2552b", "국밥·면"
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const httpsOnly = (u) => (/^https:\/\//i.test(u || "") ? u : "");
+const YESUP_URL = "https://yesup.co.kr";
+const YESUP_EMAIL = "design@yesup.co.kr";
+// Gemini API 키 형식: AQ.(2026-05-28 이후 발급, 마침표 포함) · AIza(기존) 모두 허용. 공백 없는 키 문자 20자 이상.
+const GEMINI_KEY_RE = /^[A-Za-z0-9._\-]{20,}$/;
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const findUrl = (t) => (String(t || "").match(/https?:\/\/[^\s<>"']+/) || [""])[0];
 const ytId = (u) => (String(u).match(/(?:youtu\.be\/|v=|shorts\/|embed\/|live\/)([\w-]{11})/) || [])[1] || "";
@@ -21,6 +26,14 @@ const KEY = { spots: "matjip.spots.v2", set: "matjip.settings.v1", old: "matjip.
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
 const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
 let settings = load(KEY.set, {});
+// 구형 모델(gemini-2.5-* · 2.0-* · 예전 기본값 gemini-helium)은 새 기본 모델로 자동 이동 (키는 그대로 유지)
+let modelMigrated = "";
+if (shouldMigrateGeminiModel(settings.geminiModel)) {
+  modelMigrated = String(settings.geminiModel || "") + " → " + DEFAULT_GEMINI_MODEL;
+  settings = { ...settings, geminiModel: DEFAULT_GEMINI_MODEL, geminiChecked: null };
+  save(KEY.set, settings);
+}
+let modelCatalog = []; // '사용 가능한 모델 목록 불러오기'로 받은 모델 id 목록(최신순, 이번 실행 동안만 기억)
 let spots = load(KEY.spots, null);
 if (!spots) { // 이전 버전 데이터 옮기기
   spots = load(KEY.old, []).map((s) => ({ ...s, visited: s.status === "visited", cat: categorize(s.kcat || "", s.cat || ""), ...regionOf(s.addr) }));
@@ -602,9 +615,16 @@ function openVideo(s, custom = null) {
 vsheet.addEventListener("click", (e) => { if (e.target === vsheet) closeVideo(); });
 vsheet.addEventListener("close", () => { stopVideo(); syncBackLayer(); }); // Esc·뒤로가기로 닫아도 소리가 멈춰요
 
+/* ---------- 업데이트 모달(dialog) ---------- */
+const usheet = $("usheet");
+usheet.addEventListener("cancel", (e) => { if (Updater.state.status === "downloading") e.preventDefault(); }); // 내려받는 중에는 못 닫아요
+usheet.addEventListener("click", (e) => { if (e.target === usheet && Updater.state.status !== "downloading") Updater.dismiss(); });
+usheet.addEventListener("close", () => { if (Updater.state.dialogOpen && Updater.state.status !== "downloading") Updater.dismiss(); syncBackLayer(); });
+
 /* ---------- 뒤로가기: 열린 화면을 한 단계씩 닫아요 ---------- */
 // 안드로이드 앱은 MainActivity가 window.matjipBack()을 불러요. 처리했으면 true, 맨 처음 화면이면 false.
 window.matjipBack = () => {
+  if (usheet.open) { if (Updater.state.status !== "downloading") Updater.dismiss(); return true; }
   if (vsheet.open) { closeVideo(); return true; }
   if (sheet.open) { closeSheet(); return true; }
   if (mapFull) { setMapFull(false); return true; }
@@ -639,7 +659,7 @@ window.addEventListener("resize", () => { if (mapFull && map && map.relayout) ma
 let backLayer = false, backLayerDropping = false;
 function syncBackLayer() {
   if (NATIVE) return;
-  const open = vsheet.open || sheet.open;
+  const open = vsheet.open || sheet.open || usheet.open;
   if (open && !backLayer) { backLayer = true; try { history.pushState({ matjipBack: true }, ""); } catch {} }
   if (!open && backLayer) { backLayer = false; backLayerDropping = true; try { history.back(); } catch { backLayerDropping = false; } }
 }
@@ -658,7 +678,207 @@ function gStatus() {
 }
 function setGStatus(st) { const e = $("s_gstate"); if (!e) return; e.className = "pill " + (st.cls || ""); e.textContent = st.text; }
 
+/* ---------- 앱 업데이트 (웹 모달 + 네이티브 다운로드·설치) ---------- */
+const fmtBytes = (n) => { n = Number(n) || 0; if (!n) return ""; if (n < 1024 * 1024) return Math.round(n / 1024) + " KB"; return (n / 1024 / 1024).toFixed(1) + " MB"; };
+function updStatusInfo() {
+  const st = Updater.state;
+  const appVer = NATIVE?.appVersion ? NATIVE.appVersion() : "";
+  switch (st.status) {
+    case "checking": return { kind: "", text: "업데이트를 확인하는 중…" };
+    case "available": return { kind: "okmsg", text: `새 버전 v${st.latest.version}이 있어요 (지금 v${st.currentVersion})` };
+    case "downloading": return { kind: "", text: `내려받는 중… ${st.progress}%` };
+    case "need_permission": return { kind: "warn", text: st.message || "설치 권한을 켠 뒤 다시 시도해 주세요" };
+    case "installing": return { kind: "okmsg", text: st.message || "설치 창을 열었어요" };
+    case "legacy": return { kind: "", text: st.message || "앱의 업데이트 안내 창을 열었어요" };
+    case "error": return { kind: "warn", text: st.error || "업데이트를 확인하지 못했어요" };
+    case "latest": return { kind: "okmsg", text: `최신 버전이에요 (v${st.currentVersion})` };
+    default:
+      return appVer ? { kind: "", text: `현재 앱 v${appVer}` } : { kind: "", text: "브라우저(웹)에서는 화면만 새로고침할 수 있어요" };
+  }
+}
+function updBoxHTML() {
+  const info = updStatusInfo();
+  if (!NATIVE) return `<p class="hintline ${info.kind}" id="s_updmsg" role="status">${esc(info.text)}</p>`;
+  const st = Updater.state;
+  const busy = st.status === "checking" || st.status === "downloading";
+  const canInstall = st.status === "available" || st.status === "need_permission";
+  let extra = "";
+  if (st.status === "downloading") extra += `<div class="upbar"><span style="width:${st.progress}%"></span></div>`;
+  if (st.status === "error" && st.errorKind === "check") extra += `<div class="row tight"><button class="btn" type="button" data-upd="release">릴리스 페이지 열기</button></div>`;
+  return `<div class="row tight">
+      <button class="btn" type="button" id="s_upd"${busy ? " disabled" : ""}>${st.status === "checking" ? "확인 중…" : "앱 업데이트 확인"}</button>
+      ${canInstall ? `<button class="btn primary" type="button" id="s_updnow">${st.status === "need_permission" ? "다시 시도" : "지금 업데이트"}</button>` : ""}
+    </div>${extra}<p class="hintline ${info.kind}" id="s_updmsg" role="status">${esc(info.text)}</p>`;
+}
+function bindUpdBox() {
+  const box = $("s_updbox"); if (!box) return;
+  $("s_upd")?.addEventListener("click", () => Updater.check({ manual: true }));
+  $("s_updnow")?.addEventListener("click", () => Updater.startUpdate());
+  box.querySelector('[data-upd="release"]')?.addEventListener("click", () => Updater.openReleasePage());
+}
+function refreshUpdateBox() {
+  const box = $("s_updbox");
+  if (box) { box.innerHTML = updBoxHTML(); bindUpdBox(); }
+  renderUpdateDialog();
+}
+function renderUpdateDialog() {
+  const dlg = $("usheet"), st = Updater.state, l = st.latest;
+  if (!dlg) return;
+  const show = st.dialogOpen && ["available", "downloading", "need_permission", "installing", "done", "error"].includes(st.status) && !(st.status === "error" && st.errorKind === "check");
+  if (!show) { if (dlg.open) dlg.close(); return; }
+  const v = l ? "v" + esc(l.version) : "";
+  let html = "";
+  if (st.status === "available") {
+    html = `<h2 id="uTitle">새 버전 ${v}이 나왔어요!</h2>
+      <p class="usub">지금 v${esc(st.currentVersion)} · 새 버전 v${esc(l.version)}${l.size ? ` · 설치 파일 ${esc(fmtBytes(l.size))}` : ""}</p>
+      <div class="unotes">${esc(l.notes || "새 버전이 준비됐어요.")}</div>
+      <div class="row"><button class="btn" type="button" data-u="later">나중에</button><button class="btn primary" type="button" data-u="now">지금 업데이트</button></div>`;
+  } else if (st.status === "downloading") {
+    html = `<h2 id="uTitle">새 버전 ${v} 내려받는 중…</h2>
+      <div class="upbar"><span style="width:${st.progress}%"></span></div>
+      <p class="usub">${esc(st.message || `다운로드 중… ${st.progress}%`)}</p>`;
+  } else if (st.status === "need_permission") {
+    html = `<h2 id="uTitle">설치 권한이 필요해요</h2>
+      <p class="usub">${esc(st.message || "설치 권한을 켠 뒤 다시 눌러 주세요")}</p>
+      <p class="hintline">'이 출처 허용'을 켜고 돌아오면 설치가 이어져요.</p>
+      <div class="row"><button class="btn" type="button" data-u="close">닫기</button><button class="btn primary" type="button" data-u="now">다시 시도</button></div>`;
+  } else if (st.status === "installing" || st.status === "done") {
+    html = `<h2 id="uTitle">설치 창을 열었어요</h2><p class="usub">${esc(st.message || "설치 창에서 ‘설치’를 눌러 주세요")}</p>
+      <div class="row"><button class="btn primary" type="button" data-u="close">닫기</button></div>`;
+  } else if (st.status === "error") {
+    html = `<h2 id="uTitle">업데이트를 설치하지 못했어요</h2><p class="usub">${esc(st.error || "알 수 없는 오류")}</p>
+      <div class="row"><button class="btn" type="button" data-u="release">릴리스 페이지 열기</button><button class="btn primary" type="button" data-u="close">닫기</button></div>`;
+  }
+  $("usheetBody").innerHTML = html;
+  $("usheetBody").querySelectorAll("[data-u]").forEach((b) => {
+    b.onclick = () => {
+      const a = b.dataset.u;
+      if (a === "later") Updater.dismiss();
+      else if (a === "close") Updater.closeDialog();
+      else if (a === "now") Updater.startUpdate();
+      else if (a === "release") Updater.openReleasePage();
+    };
+  });
+  if (!dlg.open) { try { dlg.showModal(); } catch {} syncBackLayer(); }
+}
+
+/* ---------- 백업 파일 (JSON 저장·공유·불러오기) ---------- */
+const b64encodeUtf8 = (str) => { const bytes = new TextEncoder().encode(str); let bin = ""; const chunk = 0x8000; for (let i = 0; i < bytes.length; i += chunk) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)); return btoa(bin); };
+const backupFileName = () => { const d = new Date(), p = (n) => String(n).padStart(2, "0"); return `matjip-map-backup-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}.json`; };
+/** 내보내기 형식: {"app":"matjip-map","v":2,"exportedAt":"...","spots":[...]} — API 키·설정은 넣지 않아요 */
+const backupJson = () => JSON.stringify({ app: "matjip-map", v: 2, exportedAt: new Date().toISOString(), spots });
+function bmsg(text, cls = "") { const e = $("s_bmsg"); if (e) { e.textContent = text; e.className = "hintline " + cls; } }
+
+async function exportBackupFile(mode) {
+  const json = backupJson(), name = backupFileName();
+  try {
+    if (NATIVE?.saveBase64File) {
+      const b64 = b64encodeUtf8(json);
+      if (mode === "share" && NATIVE?.shareBase64File) { NATIVE.shareBase64File(name, b64, "application/json"); bmsg("공유할 앱을 골라 주세요.", "okmsg"); return; }
+      const where = NATIVE.saveBase64File(name, b64, "application/json");
+      bmsg(`백업 파일을 저장했어요 (${where || name})`, "okmsg"); return;
+    }
+    const blob = new Blob([json], { type: "application/json" });
+    if (mode === "share" && navigator.share && navigator.canShare) {
+      const file = new File([blob], name, { type: "application/json" });
+      if (navigator.canShare({ files: [file] })) {
+        try { await navigator.share({ files: [file], title: "맛집 지도 백업" }); bmsg("백업 파일을 공유했어요.", "okmsg"); return; }
+        catch (e) { if (e?.name === "AbortError") { bmsg("공유를 취소했어요."); return; } }
+      }
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a"); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    bmsg(`백업 파일을 내려받았어요 (${name})`, "okmsg");
+  } catch { bmsg("백업 파일을 저장하지 못했어요.", "warn"); }
+}
+
+/** 불러온 가게 하나를 정리: id·카테고리 보정, 비어 있는 sido/sigungu는 주소에서 자동 계산 */
+function normalizeImportedSpot(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const name = String(raw.name || "").trim();
+  if (!name) return null;
+  const inc = { ...raw, name };
+  if (!inc.id) inc.id = newId();
+  inc.cat = inc.cat && CATEGORY_ORDER.includes(inc.cat) ? inc.cat : categorize(inc.kcat || "", inc.cat || inc.summary || "");
+  const r = regionOf(inc.addr || "");
+  if (!String(inc.sido || "").trim()) inc.sido = r.sido;
+  if (!String(inc.sigungu || "").trim()) inc.sigungu = r.sigungu;
+  inc.visited = !!inc.visited;
+  if (typeof inc.memo !== "string") inc.memo = "";
+  return inc;
+}
+/** 백업 텍스트 → 가게 목록. {spots:[...]} 와 최상위 배열 [...] 둘 다 받아요 */
+function parseBackupText(text) {
+  let j; try { j = JSON.parse(String(text || "")); } catch { return { error: "백업을 읽지 못했어요. 맛집 지도 JSON 백업 파일인지 확인해 주세요." }; }
+  let list = null;
+  if (Array.isArray(j)) list = j;
+  else if (j && typeof j === "object" && Array.isArray(j.spots)) list = j.spots;
+  if (!list) return { error: "맛집 지도 백업 형식이 아니에요." };
+  if (!list.length) return { error: "백업에 가게가 없어요." };
+  const items = list.map(normalizeImportedSpot).filter(Boolean);
+  if (!items.length) return { error: "백업에서 읽을 수 있는 가게가 없어요." };
+  return { ok: true, items, skipped: list.length - items.length };
+}
+function applyImport(items, mode) {
+  let added = 0, updated = 0, same = 0, replaced = 0;
+  if (mode === "replace") { replaced = spots.length; spots = items.map((x) => ({ ...x })); added = spots.length; }
+  else {
+    for (const inc of items) {
+      const old = findSameSpot(spots, inc);
+      if (old) { if (mergeSpot(old, inc) > 0) updated++; else same++; }
+      else { spots.push(inc); added++; }
+    }
+  }
+  persist(); render(); fit();
+  if (mode === "replace") return `기존 ${replaced}곳을 덮어쓰고 백업 ${added}곳으로 복원`;
+  const bits = [];
+  if (added) bits.push(`새로 ${added}곳 추가`);
+  if (updated) bits.push(`기존 ${updated}곳 정보 업데이트`);
+  if (same) bits.push(`변경 없는 ${same}곳`);
+  return bits.join(" · ") || "가져올 가게가 없어요";
+}
+function showImportChoice(res) {
+  const box = $("s_impchoice"); if (!box) return;
+  if (!res.ok) { box.hidden = false; box.innerHTML = `<p class="warn">${esc(res.error)}</p>`; return; }
+  const { items, skipped } = res;
+  const regions = [...new Set(items.map((x) => `${x.sido} ${x.sigungu}`.trim()))];
+  box.hidden = false;
+  box.innerHTML = `<p class="hintline">백업 파일에서 <b>${items.length}곳</b>을 읽었어요${skipped ? ` (이름 없는 ${skipped}곳 제외)` : ""}.<br>${esc(regions.slice(0, 4).join(", "))}${regions.length > 4 ? " 등" : ""} · 지금 기기에는 ${spots.length}곳<br>어떻게 넣을까요?</p>
+    <div class="row tight"><button class="btn primary" type="button" id="s_imp_merge">합쳐서 병합</button><button class="btn" type="button" id="s_imp_replace">덮어쓰기(복원)</button><button class="btn" type="button" id="s_imp_cancel">취소</button></div>`;
+  $("s_imp_merge").onclick = () => finishImport(items, "merge");
+  $("s_imp_replace").onclick = () => finishImport(items, "replace");
+  $("s_imp_cancel").onclick = () => { box.hidden = true; box.innerHTML = ""; };
+}
+function finishImport(items, mode) {
+  const summary = applyImport(items, mode);
+  closeSheet();
+  showResult(`<p>백업에서 <b>${items.length}곳</b>을 읽어 ${mode === "replace" ? "" : "— "}${esc(summary)}.</p>`);
+}
+function openYesup(e) {
+  if (e) e.preventDefault();
+  try {
+    if (NATIVE?.openUrl) { NATIVE.openUrl(YESUP_URL); return; }
+    if (NATIVE?.openExternal) { NATIVE.openExternal(YESUP_URL); return; }
+  } catch {}
+  window.open(YESUP_URL, "_blank", "noopener");
+}
+window.matjipUpdateMessage = (m) => { const e = $("s_updmsg"); if (e) e.textContent = m; };
+
 $("openSettings").onclick = () => openSettings("ai");
+
+/** AI 탭 모델 선택지: 내장 목록 + '모델 목록 불러오기'로 받은 모델(최신순) + 현재 저장된 모델 */
+function modelOptionsHTML(current) {
+  const labelOf = (id) => (GEMINI_MODELS.find((m) => m.id === id) || {}).label || id;
+  const rows = [], seen = new Set();
+  for (const id of [...modelCatalog, ...GEMINI_MODELS.map((m) => m.id)]) {
+    if (seen.has(id)) continue;
+    seen.add(id); rows.push([id, labelOf(id)]);
+  }
+  if (current && !seen.has(current)) rows.push([current, current]);
+  return rows.map(([id, label]) => `<option value="${esc(id)}"${id === current ? " selected" : ""}>${esc(label)}</option>`).join("");
+}
+
 function openSettings(tab = "ai") {
   const appVer = NATIVE?.appVersion ? NATIVE.appVersion() : "";
   const model = settings.geminiModel || DEFAULT_GEMINI_MODEL;
@@ -673,15 +893,18 @@ function openSettings(tab = "ai") {
       <div class="sec first">
         <h3>Gemini AI <span class="pill ${st.cls}" id="s_gstate">${esc(st.text)}</span></h3>
         <p>Gemini API 키를 넣으면 영상 설명란에 가게 정보가 없어도 <b>영상·음성 내용을 직접 살펴</b> 맛집을 찾아요.</p>
-        <label class="fl">Gemini API 키<input id="s_gemini" type="password" value="${esc(settings.geminiKey || "")}" placeholder="AIza..." autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-        <p class="hintline">키 발급 → <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a><br>키는 이 기기에만 저장되고 Google(generativelanguage.googleapis.com)로만 보내요.</p>
-        <label class="fl">모델<select id="s_gmodel">${GEMINI_MODELS.map((m) => `<option value="${esc(m.id)}"${m.id === model ? " selected" : ""}>${esc(m.label)}</option>`).join("")}</select></label>
+        <label class="fl">Gemini API 키<input id="s_gemini" type="password" value="${esc(settings.geminiKey || "")}" placeholder="AQ.… 또는 AIza…" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <p class="hintline">키 발급 → <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> (AQ. 키 · AIza 키 모두 돼요)<br>키는 이 기기에만 저장되고 Google(generativelanguage.googleapis.com)로만 보내요.</p>
+        <label class="fl">모델<select id="s_gmodel">${modelOptionsHTML(model)}</select></label>
         <div class="row tight">
           <button class="btn primary" type="button" id="s_gsave">키 저장</button>
           <button class="btn" type="button" id="s_gtest">연결 테스트</button>
           <button class="btn" type="button" id="s_gdel">키 삭제</button>
         </div>
-        <p id="s_gmsg" class="hintline" role="status"></p>
+        <div class="row tight">
+          <button class="btn wide" type="button" id="s_gmodels">사용 가능한 모델 목록 불러오기</button>
+        </div>
+        <p id="s_gmsg" class="hintline" role="status">${modelMigrated ? `이전 모델(${esc(modelMigrated)})을 새 기본 모델로 자동 변경했어요.` : ""}</p>
       </div>
       <details class="sec"><summary>Claude API 키 · 카카오 JavaScript 키 (고급 설정)</summary>
         <label class="fl">카카오 JavaScript 키${CFG.kakaoKey ? " (비워 두면 기본 키)" : ""}<input id="s_kakao" value="${esc(settings.kakaoKey || "")}" autocomplete="off"></label>
@@ -690,17 +913,40 @@ function openSettings(tab = "ai") {
       </details>
     </section>
     <section class="pane" data-pane="backup"${tab === "backup" ? "" : " hidden"}>
-      <div class="sec first"><h3>백업</h3><p>맛집 ${spots.length}곳을 복사해 두거나, 복사한 백업을 붙여 넣어 되살려요.</p>
-        <div class="row tight"><button class="btn" type="button" id="s_export">백업 복사</button><button class="btn" type="button" id="s_import">백업 붙여넣기</button></div>
+      <div class="sec first"><h3>백업</h3><p>맛집 ${spots.length}곳을 파일로 저장하거나 복사해 두고, 백업 파일·복사한 내용을 불러와 되살려요. <b>Gemini API 키는 백업에 들어가지 않아요.</b></p>
+        <div class="row tight">
+          <button class="btn" type="button" id="s_savefile">JSON 파일 저장</button>
+          <button class="btn" type="button" id="s_sharefile">JSON 공유</button>
+        </div>
+        <div class="row tight">
+          <button class="btn" type="button" id="s_export">백업 복사</button>
+          <button class="btn" type="button" id="s_import">백업 붙여넣기</button>
+        </div>
+        <div class="row tight">
+          <label class="btn wide filebtn" for="s_impfile">JSON 불러오기(복원)</label>
+          <input id="s_impfile" type="file" accept="application/json,.json" hidden>
+        </div>
         <label class="fl" id="s_impw" hidden><textarea id="s_imp" placeholder="백업 내용"></textarea></label>
+        <div id="s_impchoice" class="impchoice" hidden></div>
+        <p id="s_bmsg" class="hintline" role="status"></p>
       </div>
     </section>
     <section class="pane" data-pane="app"${tab === "app" ? "" : " hidden"}>
       <div class="sec first"><h3>업데이트</h3><p>화면 <code>${esc(CFG.webVersion)}</code>${appVer ? ` · 앱 <code>${esc(appVer)}</code>` : ""}</p>
-        <div class="row tight">${NATIVE?.checkUpdate ? '<button class="btn" type="button" id="s_upd">앱 업데이트 확인</button>' : ""}<button class="btn" type="button" id="s_reload">화면 새로고침</button></div><p id="s_updmsg"></p>
+        <div id="s_updbox">${updBoxHTML()}</div>
+        <div class="row tight"><button class="btn" type="button" id="s_reload">화면 새로고침</button></div>
       </div>
     </section>
-    <div class="row"><button class="btn primary" type="button" id="s_x">닫기</button></div>`);
+    <div class="row"><button class="btn primary" type="button" id="s_x">닫기</button></div>
+    <a class="yesup-banner" id="yesupBanner" href="${YESUP_URL}" target="_blank" rel="noopener" aria-label="제작·디자인예숲 홈페이지 열기">
+      <span class="yesup-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M20 4c-8 0-14 3.6-14 10.5 0 1.6.4 3 1 4.1L4 21.6l1.4 1.4 3-2.9c1 .5 2.2.9 3.6.9C18.8 21 20 13.6 20 4Zm-2.2 2.3c-.3 4.8-1.8 10.5-6.2 11.6-.5-5.5 1.5-9.6 6.2-11.6Z"/></svg></span>
+      <span class="yesup-txt">
+        <span class="yesup-title">제작 · 디자인예숲</span>
+        <span class="yesup-sub">지역 소상공인·농가·교회 맞춤 제작 · 상담 후 견적</span>
+        <span class="yesup-mail">${YESUP_EMAIL}</span>
+      </span>
+      <span class="yesup-go">yesup.co.kr ›</span>
+    </a>`);
 
   const body = $("sheetBody");
   body.querySelectorAll(".tabs [role=tab]").forEach((b) => b.onclick = () => {
@@ -711,26 +957,53 @@ function openSettings(tab = "ai") {
   const gInputs = () => ({ key: $("s_gemini").value.trim(), model: $("s_gmodel").value || DEFAULT_GEMINI_MODEL });
 
   $("s_x").onclick = closeSheet;
+  const checkKeyFormat = (key) => {
+    if (!GEMINI_KEY_RE.test(key)) { gmsg("Gemini API 키 형식이 아니에요. AQ. 또는 AIza로 시작하는 전체 키(공백 없음)를 붙여넣어 주세요.", "warn"); return false; }
+    return true;
+  };
   $("s_gsave").onclick = () => {
     const { key, model: m } = gInputs();
     if (!key) { gmsg("Gemini API 키를 먼저 넣어 주세요.", "warn"); $("s_gemini").focus(); return; }
+    if (!checkKeyFormat(key)) { $("s_gemini").focus(); return; }
     const changed = key !== (settings.geminiKey || "") || m !== (settings.geminiModel || DEFAULT_GEMINI_MODEL);
     settings = { ...settings, geminiKey: key, geminiModel: m, geminiChecked: changed ? null : settings.geminiChecked };
-    save(KEY.set, settings);
+    save(KEY.set, settings); modelMigrated = "";
     setGStatus(gStatus()); gmsg("저장했어요. '연결 테스트'로 잘 되는지 확인해 보세요.", "okmsg");
   };
   $("s_gtest").onclick = async () => {
     const { key, model: m } = gInputs();
     if (!key) { gmsg("Gemini API 키를 먼저 넣어 주세요.", "warn"); $("s_gemini").focus(); return; }
+    if (!checkKeyFormat(key)) { $("s_gemini").focus(); return; }
     $("s_gtest").disabled = true; gmsg("확인 중…");
     try {
       const r = await testGemini({ apiKey: key, model: m });
       settings = { ...settings, geminiKey: key, geminiModel: m, geminiChecked: { ok: true, model: r.model, at: Date.now() } };
-      save(KEY.set, settings);
+      save(KEY.set, settings); modelMigrated = "";
       setGStatus(gStatus());
       gmsg(`연결됐어요 · ${r.model}${r.displayName ? ` (${r.displayName})` : ""} · ${r.ms}ms`, "okmsg");
     } catch (err) { gmsg(err.userMessage || err.message || String(err), "warn"); }
     finally { if ($("s_gtest")) $("s_gtest").disabled = false; }
+  };
+  $("s_gmodels").onclick = async () => {
+    const { key } = gInputs();
+    if (!key) { gmsg("Gemini API 키를 먼저 넣어 주세요.", "warn"); $("s_gemini").focus(); return; }
+    const btn = $("s_gmodels"); btn.disabled = true; gmsg("사용 가능한 모델 목록을 불러오는 중…");
+    try {
+      const res = await listGeminiModels({ apiKey: key });
+      const sorted = sortGeminiModelsNewestFirst(res.models || []);
+      if (!sorted.length) { gmsg("이 키로 쓸 수 있는 Gemini 모델이 없어요.", "warn"); return; }
+      modelCatalog = sorted;
+      const cur = $("s_gmodel").value || settings.geminiModel || DEFAULT_GEMINI_MODEL;
+      let picked = cur, auto = false;
+      if (!sorted.includes(cur)) { picked = pickBestGeminiModel(sorted) || cur; auto = true; }
+      $("s_gmodel").innerHTML = modelOptionsHTML(picked);
+      if (picked !== (settings.geminiModel || DEFAULT_GEMINI_MODEL)) {
+        settings = { ...settings, geminiModel: picked, geminiChecked: null };
+        save(KEY.set, settings); setGStatus(gStatus());
+      }
+      gmsg(`모델 ${sorted.length}개를 불러왔어요 · ${picked} 선택됨${auto ? " (지금 모델이 이 키의 목록에 없어 자동 선택했어요)" : ""}`, "okmsg");
+    } catch (err) { gmsg(err.userMessage || err.message || String(err), "warn"); }
+    finally { if ($("s_gmodels")) $("s_gmodels").disabled = false; }
   };
   $("s_gdel").onclick = (e) => {
     if (!e.target.dataset.sure) { e.target.dataset.sure = "1"; e.target.textContent = "한 번 더 누르면 삭제"; return; }
@@ -745,32 +1018,40 @@ function openSettings(tab = "ai") {
     settings = { ...settings, kakaoKey: k, claudeKey: $("s_claude").value.trim() }; save(KEY.set, settings); closeSheet();
     if (changed) location.reload();
   };
-  $("s_export").onclick = async (e) => { e.target.textContent = (await copyText(JSON.stringify({ app: "matjip-map", v: 2, spots }))) ? "복사했어요" : "복사 실패"; };
+  $("s_export").onclick = async (e) => { e.target.textContent = (await copyText(backupJson())) ? "복사했어요" : "복사 실패"; };
+  $("s_savefile").onclick = () => exportBackupFile("save");
+  $("s_sharefile").onclick = () => exportBackupFile("share");
+  $("s_impfile").onchange = () => {
+    const f = $("s_impfile").files?.[0]; if (!f) return;
+    const reader = new FileReader();
+    reader.onload = () => { $("s_impfile").value = ""; showImportChoice(parseBackupText(String(reader.result || ""))); };
+    reader.onerror = () => { $("s_impfile").value = ""; bmsg("파일을 읽지 못했어요.", "warn"); };
+    reader.readAsText(f);
+  };
   $("s_import").onclick = () => {
     if ($("s_impw").hidden) { $("s_impw").hidden = false; $("s_import").textContent = "되살리기"; return; }
-    try {
-      const j = JSON.parse($("s_imp").value); if (!Array.isArray(j.spots)) throw 0;
-      let added = 0, updated = 0, same = 0;
-      for (const raw of j.spots) {
-        if (!raw || !raw.id || !raw.name) continue;
-        const inc = { ...raw, cat: raw.cat && CATEGORY_ORDER.includes(raw.cat) ? raw.cat : categorize(raw.kcat || "", raw.cat || ""), ...(raw.sido ? {} : regionOf(raw.addr)) };
-        const old = findSameSpot(spots, inc);
-        if (old) { if (mergeSpot(old, inc) > 0) updated++; else same++; }
-        else { spots.push(inc); added++; }
-      }
-      persist(); closeSheet(); render(); fit();
-      const bits = [];
-      if (added) bits.push(`새로 ${added}곳 추가`);
-      if (updated) bits.push(`기존 ${updated}곳 정보 업데이트`);
-      if (same) bits.push(`변경 없는 ${same}곳`);
-      $("s_imp").value = ""; $("s_imp").placeholder = "백업 내용"; $("s_impw").hidden = true; $("s_import").textContent = "백업 붙여넣기";
-      showResult(`<p>백업에서 ${bits.length ? bits.join(" · ") : "가져올 가게가 없어요"}.</p>`);
-    } catch { $("s_imp").value = ""; $("s_imp").placeholder = "백업을 읽지 못했어요. 다시 붙여 넣어 주세요."; }
+    const res = parseBackupText($("s_imp").value);
+    if (!res.ok) { bmsg(res.error, "warn"); return; }
+    const items = res.items;
+    let added = 0, updated = 0, same = 0;
+    for (const inc of items) {
+      const old = findSameSpot(spots, inc);
+      if (old) { if (mergeSpot(old, inc) > 0) updated++; else same++; }
+      else { spots.push(inc); added++; }
+    }
+    persist(); closeSheet(); render(); fit();
+    const bits = [];
+    if (added) bits.push(`새로 ${added}곳 추가`);
+    if (updated) bits.push(`기존 ${updated}곳 정보 업데이트`);
+    if (same) bits.push(`변경 없는 ${same}곳`);
+    $("s_imp").value = ""; $("s_imp").placeholder = "백업 내용"; $("s_impw").hidden = true; $("s_import").textContent = "백업 붙여넣기";
+    showResult(`<p>백업에서 ${bits.length ? bits.join(" · ") : "가져올 가게가 없어요"}.</p>`);
   };
   $("s_reload").onclick = reloadFresh;
-  if ($("s_upd")) $("s_upd").onclick = () => { $("s_updmsg").textContent = "확인 중…"; NATIVE.checkUpdate(true); };
+  bindUpdBox();
+  $("yesupBanner")?.addEventListener("click", openYesup);
+  if (tab === "backup") bmsg("");
 }
-window.matjipUpdateMessage = (m) => { const e = $("s_updmsg"); if (e) e.textContent = m; };
 function reloadFresh() { if (NATIVE?.reloadFresh) NATIVE.reloadFresh(); else location.replace(location.pathname + "?v=" + Date.now()); }
 
 async function checkWebVersion() {
@@ -795,6 +1076,9 @@ window.matjipShare = receiveShare;
 
 $("ver").textContent = `맛집 지도 · ${CFG.webVersion}`;
 render(); loadKakao(); checkWebVersion();
+Updater.init();
+Updater.subscribe(() => refreshUpdateBox());
+Updater.scheduleAutoCheck();
 document.addEventListener("visibilitychange", () => { if (!document.hidden) checkWebVersion(); });
 const sp = new URLSearchParams(location.search).get("share");
 if (sp) { history.replaceState(null, "", location.pathname); receiveShare(sp); }
