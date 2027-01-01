@@ -143,7 +143,7 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 백업 JSON 불러오기 등 — 파일 관리자마다 MIME 형식이 달라서 */* 로 고르게 해요. */
+    /** 백업 JSON 불러오기 등 — 파일 관리자마다 MIME 형식이 달라서 모든 형식(*)으로 고르게 해요. */
     private fun openDocumentPicker(): Boolean {
         return try {
             val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
