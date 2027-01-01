@@ -41,6 +41,8 @@ class MainActivity : Activity() {
     private lateinit var chrome: WebChromeClient
     private lateinit var updater: Updater
     private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var cameraUri: Uri? = null // 카메라로 찍은 사진의 FileProvider 주소
+    private var cameraFile: File? = null
     private var fullscreenView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private var backBusy = false // 웹에 뒤로가기를 묻고 답을 기다리는 동안 중복 실행 방지
@@ -80,19 +82,16 @@ class MainActivity : Activity() {
         }
         chrome = object : WebChromeClient() {
             override fun onShowFileChooser(view: WebView, cb: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
-                // 백업 JSON 불러오기 전용 — 파일 관리자마다 MIME 형식이 달라서 */* 로 고르게 해요.
                 fileCallback?.onReceiveValue(null)
                 fileCallback = cb
-                return try {
-                    val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "*/*"
-                    }
-                    startActivityForResult(Intent.createChooser(intent, "백업 파일 고르기"), REQ_FILES)
-                    true
-                } catch (e: ActivityNotFoundException) {
-                    fileCallback = null; false
+                val types = (params.acceptTypes ?: arrayOf<String>()).filter { it.isNotBlank() }
+                // 사진(image/*)은 카메라 촬영·갤러리 여럭 장, 그 밖(백업 JSON 등)은 예전처럼 문서 고르기(*/*)
+                val wantsImage = params.isCaptureEnabled || types.any { it.startsWith("image/") }
+                if (wantsImage) {
+                    if (params.isCaptureEnabled && launchCamera()) return true
+                    if (openImagePicker(allowMultiple = !params.isCaptureEnabled)) return true
                 }
+                return openDocumentPicker()
             }
 
             // 인앱 유튜브 iframe의 전체 화면 버튼
@@ -144,6 +143,66 @@ class MainActivity : Activity() {
         }
     }
 
+    /** 백업 JSON 불러오기 등 — 파일 관리자마다 MIME 형식이 달라서 */* 로 고르게 해요. */
+    private fun openDocumentPicker(): Boolean {
+        return try {
+            val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            startActivityForResult(Intent.createChooser(intent, "백업 파일 고르기"), REQ_FILES)
+            true
+        } catch (e: ActivityNotFoundException) {
+            fileCallback = null; false
+        }
+    }
+
+    /** 갤러리·사진 앱에서 고르기 — 여러 장 선택(allowMultiple)을 켜요. */
+    private fun openImagePicker(allowMultiple: Boolean): Boolean {
+        return try {
+            val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "image/*"
+                if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+            startActivityForResult(Intent.createChooser(intent, "사진 고르기"), REQ_FILES)
+            true
+        } catch (e: ActivityNotFoundException) {
+            fileCallback = null; false
+        }
+    }
+
+    /** 카메라 앱으로 사진 찍기 — cacheDir/camera 에 저장하고 FileProvider 주소로 웹에 넘겨요(카메라 권한 필요 없음). */
+    private fun launchCamera(): Boolean {
+        return try {
+            val dir = File(cacheDir, "camera")
+            if (!dir.exists()) dir.mkdirs()
+            try {
+                val old = System.currentTimeMillis() - 24 * 3600 * 1000L
+                dir.listFiles()?.forEach { f -> if (f.isFile && f.lastModified() < old) f.delete() }
+            } catch (_: Exception) {}
+            val file = File(dir, "photo_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                clipData = ClipData.newUri(contentResolver, "photo", uri)
+            }
+            cameraFile = file
+            cameraUri = uri
+            startActivityForResult(intent, REQ_CAMERA)
+            true
+        } catch (e: Exception) { // 카메라 앱이 없거나 막히면 갤러리 고르기로 넘어가요
+            cameraFile = null; cameraUri = null
+            false
+        }
+    }
+
+    private fun sendFileResult(uris: Array<Uri>?) {
+        fileCallback?.onReceiveValue(uris)
+        fileCallback = null
+    }
+
     @Deprecated("Activity API")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == REQ_FILES) {
@@ -153,7 +212,13 @@ class MainActivity : Activity() {
                 data.data != null -> arrayOf(data.data!!)
                 else -> null
             }
-            fileCallback?.onReceiveValue(uris); fileCallback = null
+            sendFileResult(uris)
+        } else if (requestCode == REQ_CAMERA) {
+            val uri = cameraUri
+            val file = cameraFile
+            cameraUri = null; cameraFile = null
+            val shot: Array<Uri>? = if (resultCode == RESULT_OK && uri != null && file != null && file.exists() && file.length() > 0) arrayOf(uri) else null
+            sendFileResult(shot)
         } else super.onActivityResult(requestCode, resultCode, data)
     }
 
@@ -308,6 +373,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_FILES = 7
+        private const val REQ_CAMERA = 8
         private val OFFLINE_HTML = """
             <html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head>
             <body style="background:#0e0e11;color:#f4f4f6;font-family:sans-serif;display:grid;place-items:center;height:90vh;text-align:center">

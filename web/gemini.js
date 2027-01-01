@@ -224,6 +224,92 @@ export async function extractWithGemini({ apiKey, model = DEFAULT_GEMINI_MODEL, 
   return { restaurants };
 }
 
+/* ---------- 사진에서 가게 정보 읽기 (직접 방문 등록) ---------- */
+const PHOTO_SCHEMA = {
+  type: "object",
+  properties: {
+    name: { type: "string", description: "사진(간판·메뉴판·영수증)에서 읽은 상호명. 없으면 빈 문자열" },
+    category: { type: "string", description: "업종 단서 (예: 한식, 국밥, 카페·디저트, 고기·구이). 없으면 빈 문자열" },
+    addressHint: { type: "string", description: "간판·영수증 등에서 읽은 주소·지역 단서. 없으면 빈 문자열" },
+    phone: { type: "string", description: "사진에서 읽은 전화번호. 없으면 빈 문자열" },
+    menus: { type: "array", items: { type: "string" }, description: "메뉴판에서 읽히는 '메뉴 가격' 문자열, 최대 10개" },
+    note: { type: "string", description: "사진에서 느껴지는 특징·분위기 한 줄. 없으면 빈 문자열" },
+  },
+  required: ["name", "category", "addressHint", "phone", "menus", "note"],
+};
+
+/**
+ * 직접 방문 등록: 매장 사진(간판·메뉴판·음식 등, 최대 5장)을 inline_data(base64)로 보내
+ * 사진에서 "분명히 보이는" 것만 구조화 JSON으로 읽어요.
+ * 반환: { name, category, addressHint, phone, menus[], note }
+ */
+export async function extractSpotFromPhotos({ apiKey, model = DEFAULT_GEMINI_MODEL, photos = [], hint = "" }) {
+  const imgs = (Array.isArray(photos) ? photos : []).filter((p) => p && p.mime && p.data).slice(0, 5);
+  if (!imgs.length) { const e = new Error("no photos"); e.userMessage = "사진을 먼저 올려 주세요."; throw e; }
+  const prompt = `첨부한 사진 ${imgs.length}장은 식당·카페의 간판, 메뉴판, 음식, 매장 안쪽 사진이야.
+사진에서 "분명히 보이거나" 강하게 확인되는 것만 골라 아래 JSON 하나로만 답해.${hint ? `\n사용자가 적은 힌트: ${hint}` : ""}
+
+규칙:
+- name: 간판·메뉴판·영수증·벽 등에 보이는 상호명(지점명 포함 그대로). 보이지 않으면 "".
+- category: 업종 단서(예: "한식", "국밥", "카페·디저트", "고기·구이", "일식"). 없으면 "".
+- addressHint: 간판·영수증·메뉴판 아래쪽 등에서 읽히는 도로명·지역 단서. 없으면 "".
+- phone: 전화번호. 없으면 "".
+- menus: 메뉴판에서 읽히는 메뉴를 "메뉴 가격" 형식으로 최대 10개(가격이 없으면 메뉴 이름만). 없으면 [].
+- note: 사진에서 느껴지는 특징·분위기 한 줄(예: "숯불구이 전문, 점심특선 있음"). 없으면 "".
+- 확실하지 않은 글자는 절대 지어내지 마. 사진에 없으면 빈 문자열 또는 빈 배열로 둬.
+- 아래 JSON 하나만 답해: {"name":"","category":"","addressHint":"","phone":"","menus":[],"note":""}`;
+
+  const parts = [
+    ...imgs.map((p) => ({ inline_data: { mime_type: p.mime, data: p.data } })),
+    { text: prompt },
+  ];
+  const data = await callApi(`models/${encodeURIComponent(model)}:generateContent`, {
+    apiKey,
+    method: "POST",
+    body: {
+      contents: [{ role: "user", parts }],
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: PHOTO_SCHEMA,
+        thinkingConfig: { thinkingLevel: "low" },
+        maxOutputTokens: 4096,
+      },
+    },
+  });
+
+  const cand = data?.candidates?.[0];
+  if (!cand) {
+    const reason = data?.promptFeedback?.blockReason || "";
+    const e = new Error("no candidate");
+    e.userMessage = reason
+      ? `Gemini가 이 사진을 읽지 못했어요(${reason}). 다른 사진으로 다시 시도하거나 직접 적어 주세요.`
+      : "Gemini가 답을 만들지 못했어요. 한 번 더 시도하거나 직접 적어 주세요.";
+    throw e;
+  }
+  const outParts = cand.content?.parts || [];
+  const text = outParts.filter((p) => !p.thought && typeof p.text === "string").map((p) => p.text).join("\n");
+  const json = parseLoose(text);
+  if (!json || typeof json !== "object") {
+    const fr = cand.finishReason || "";
+    const e = new Error("bad json");
+    if (fr === "SAFETY" || fr === "PROHIBITED_CONTENT" || fr === "RECITATION" || fr === "BLOCKLIST") e.userMessage = `Gemini가 이 사진 내용을 답으로 만들지 못했어요(${fr}). 직접 적어 주세요.`;
+    else e.userMessage = "Gemini 답변을 읽지 못했어요. 한 번 더 시도하거나 직접 적어 주세요.";
+    throw e;
+  }
+  const str = (v) => (typeof v === "string" ? v.trim() : "");
+  const menus = Array.isArray(json.menus)
+    ? json.menus.map(String).map((m) => m.trim()).filter(Boolean).slice(0, 10)
+    : [];
+  return {
+    name: str(json.name),
+    category: str(json.category),
+    addressHint: str(json.addressHint),
+    phone: str(json.phone),
+    menus,
+    note: str(json.note),
+  };
+}
+
 // Google 검색 연동(google_search) 전용: 고른 모델의 검색 연동이 막힐 때(429/404) 한 번 다시 시도하는 대체 모델
 export const SEARCH_FALLBACK_MODEL = "gemini-3.5-flash-lite";
 

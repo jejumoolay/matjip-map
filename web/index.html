@@ -29,6 +29,12 @@
   <div id="result" class="result" hidden></div>
 </form>
 
+<button type="button" class="visitentry" id="openVisit" aria-haspopup="dialog">
+  <span class="vi" aria-hidden="true">📷</span>
+  <span class="vt"><b>직접 방문한 집 등록</b><small>매장·메뉴 사진을 찍어 올리면 AI가 읽어서 채워요</small></span>
+  <span class="vgo" aria-hidden="true">›</span>
+</button>
+
 <div class="seg" role="tablist" aria-label="정리 방식">
   <button role="tab" id="byCat" aria-selected="true">카테고리별</button>
   <button role="tab" id="byRegion" aria-selected="false">지역별</button>
@@ -51,6 +57,8 @@
 <dialog id="sheet"><div class="sheet" id="sheetBody"></div></dialog>
 <dialog id="vsheet"><div class="vsheet" id="vsheetBody"></div></dialog>
 <dialog id="usheet"><div class="sheet usheet" id="usheetBody"></div></dialog>
+<dialog id="addsheet"><div class="sheet" id="addsheetBody"></div></dialog>
+<dialog id="lbox" class="lbox"><button type="button" id="lboxX" aria-label="사진 닫기">✕</button><img id="lboxImg" alt="사진 크게 보기"></dialog>
 
 <script src="app.js" type="module"></script>
 </body>
